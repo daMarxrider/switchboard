@@ -40,7 +40,7 @@ from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
@@ -1206,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 match = pattern.fullmatch(url.path)
                 if match:
-                    fn(self, qs, *match.groups())
+                    fn(self, qs, *map(unquote, match.groups()))
                     return
             if method == "GET":
                 self._static(url.path)
@@ -1608,10 +1608,17 @@ class Handler(BaseHTTPRequestHandler):
     def r_locks(self, qs):
         self._send(200, {"locks": self.store.locks()})
 
+    def _check_lock_name(self, name: str) -> None:
+        if not NAME_RE.match(name):
+            raise ApiError(
+                400,
+                f"invalid lock name {name!r}: use up to 64 letters, digits and _ . : / -,"
+                " starting with a letter or digit",
+            )
+
     def r_lock_acquire(self, qs, name):
         body = self._body()
-        if not NAME_RE.match(name):
-            raise ApiError(400, f"invalid lock name {name!r}")
+        self._check_lock_name(name)
         holder = self._as(_str(body, "agent", required=True, pattern=NAME_RE))
         ttl = body.get("ttl", 900)
         if not isinstance(ttl, (int, float)) or not 1 <= ttl <= 7 * 86400:
@@ -1637,6 +1644,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(409, {"error": f"lock {name!r} is held by {lock['holder']}", "lock": lock})
 
     def r_lock_release(self, qs, name):
+        self._check_lock_name(name)
         holder = qs.get("agent", [""])[0]
         if not NAME_RE.match(holder):
             raise ApiError(400, "release needs agent=<your name>")
@@ -1711,8 +1719,9 @@ ROUTES = [
         ("GET", r"/api/agents", Handler.r_agents),
         ("POST", r"/api/agents/heartbeat", Handler.r_heartbeat),
         ("GET", r"/api/locks", Handler.r_locks),
-        ("POST", r"/api/locks/([^/]+)", Handler.r_lock_acquire),
-        ("DELETE", r"/api/locks/([^/]+)", Handler.r_lock_release),
+        # Any rest of the path is the name: an sb from before names were encoded sends a / as it is.
+        ("POST", r"/api/locks/(.*)", Handler.r_lock_acquire),
+        ("DELETE", r"/api/locks/(.*)", Handler.r_lock_release),
     ]
 ]
 

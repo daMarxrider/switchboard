@@ -902,6 +902,40 @@ class LockTest(ServerCase):
         status, lock = self.api("POST", "/api/locks/gpu?wait=10", {"agent": "b", "ttl": 60})
         self.assertEqual((status, lock["holder"]), (200, "b"))
 
+    def fails(self, *argv):
+        """Run sb for a command that fails; returns what it says."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+            sb.main(["--url", self.url, "--as", "a", *argv])
+        self.assertEqual(e.exception.code, 1)
+        return err.getvalue()
+
+    def test_every_allowed_name_works_from_sb(self):
+        for name in ("host:deploy", "deploy/web", "a.b/c:d-e_f"):
+            with self.subTest(name):
+                self.assertEqual(self.cli("a", "lock", name)[0], 0)
+                self.assertEqual([lk["name"] for lk in self.api("GET", "/api/locks")[1]["locks"]], [name])
+                self.assertEqual(self.cli("b", "lock", name)[0], 3)
+                self.assertEqual(self.cli("a", "unlock", name)[0], 0)
+                self.assertEqual(self.api("GET", "/api/locks")[1]["locks"], [])
+
+    def test_the_server_takes_names_encoded_like_the_page_and_plain_like_an_older_sb(self):
+        for name, path in (("x:y/z", "x%3Ay%2Fz"), ("x:y", "x:y"), ("x/y", "x/y")):
+            with self.subTest(path):
+                status, lock = self.api("POST", f"/api/locks/{path}", {"agent": "a", "ttl": 60})
+                self.assertEqual((status, lock.get("name")), (200, name))
+                self.assertEqual(self.api("DELETE", f"/api/locks/{path}?agent=owner&force=1")[0], 200)
+
+    def test_sb_sends_a_colon_as_it_is_for_servers_that_do_not_decode_names(self):
+        self.assertEqual(sb.in_path("host:deploy"), "host:deploy")
+
+    def test_a_name_that_is_not_allowed_gets_a_clear_error(self):
+        for name in ("my lock", "/x", "what?", "größe", "a\nb", "x" * 65, ""):
+            with self.subTest(name):
+                self.assertIn("invalid lock name", self.fails("lock", name))
+                self.assertIn("invalid lock name", self.fails("unlock", name))
+        self.assertIn("invalid channel 'my chan'", self.fails("topic", "my chan", "x"))
+
 
 class AskAndEventsTest(ServerCase):
     def test_cli_ask_returns_first_reply(self):

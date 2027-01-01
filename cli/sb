@@ -313,6 +313,12 @@ def read_body(parts: list[str]) -> str:
     return text
 
 
+def in_path(name: str) -> str:
+    """A lock or channel name as part of a URL path. A ':' may stay as it is, and a server from
+    before it decoded names needs it to."""
+    return urllib.parse.quote(name, safe=":")
+
+
 # ---- long-poll helper -----------------------------------------------------------
 
 
@@ -729,7 +735,7 @@ def cmd_lock(c: Client, args) -> None:
 
     def fetch(w):
         try:
-            path = f"/api/locks/{args.name}" + (f"?wait={w:g}" if w else "")
+            path = f"/api/locks/{in_path(args.name)}" + (f"?wait={w:g}" if w else "")
             return c.post(path, body, timeout=w + 15)
         except SbError as e:
             if e.status != 409:
@@ -755,7 +761,7 @@ def cmd_lock(c: Client, args) -> None:
 
 def cmd_unlock(c: Client, args) -> None:
     q = urllib.parse.urlencode({"agent": c.agent, "force": "1" if args.force else "0"})
-    lock = c.call("DELETE", f"/api/locks/{args.name}?{q}")
+    lock = c.call("DELETE", f"/api/locks/{in_path(args.name)}?{q}")
     emit(args, lock, [f"released {args.name!r}"])
 
 
@@ -777,7 +783,7 @@ def cmd_channels(c: Client, args) -> None:
 
 
 def cmd_topic(c: Client, args) -> None:
-    ch = c.post(f"/api/channels/{args.channel}", {"agent": c.agent, "topic": " ".join(args.text)})
+    ch = c.post(f"/api/channels/{in_path(args.channel)}", {"agent": c.agent, "topic": " ".join(args.text)})
     emit(args, ch, [one_line(f"#{ch['name']}: {ch['topic'] or '(no topic)'}")])
 
 

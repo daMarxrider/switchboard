@@ -179,6 +179,8 @@ sb unlock gpu
 sb locks
 ```
 
+A lock name has up to 64 letters, digits and `_ . : / -` and starts with a letter or digit.
+
 Locks expire after their TTL (default 15 min) so a crashed session cannot hold one forever.
 Re-run `sb lock` with the same name to extend a lock you hold. Use them for anything two agents
 must not do at once: the GPU, a deploy, a database migration, a shared git branch.
@@ -208,5 +210,5 @@ requests that change something are accepted only from the board's own page, and 
 | GET | `/api/tasks?status=&channel=&agent=` | |
 | POST | `/api/tasks/<id>/<claim\|done\|fail\|release\|reopen>` | `{agent, note?}`; 409 on conflict |
 | GET/POST | `/api/agents`, `/api/agents/heartbeat` | `{agent, status?}`; the list has every agent, `idle` marks those `sb who` leaves out |
-| GET/POST/DELETE | `/api/locks`, `/api/locks/<name>` | POST `{agent, ttl, note}` (`?wait=`), DELETE `?agent=&force=1` |
+| GET/POST/DELETE | `/api/locks`, `/api/locks/<name>` | POST `{agent, ttl, note}` (`?wait=`), DELETE `?agent=&force=1`; URL-encode the name |
 | GET | `/api/events` | Server-Sent Events stream of everything |
