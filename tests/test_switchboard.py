@@ -543,6 +543,97 @@ class AgentErgonomicsTest(ServerCase):
         self.assertIn("(+3 older:", out)
 
 
+class BadRequestTest(ServerCase):
+    """Whatever a client sends, it gets an answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.handler = self.httpd.RequestHandlerClass
+        self.tracebacks = []
+        self.httpd.handle_error = lambda *_: self.tracebacks.append(sys.exc_info()[1])
+
+    def raw(self, request):
+        import socket
+        with socket.create_connection(self.httpd.server_address, timeout=10) as sock:
+            sock.sendall(request)
+            with sock.makefile("rb") as f:
+                status = f.readline().split()
+        return int(status[1]) if status else None
+
+    def send(self, path, data):
+        return self.raw(b"POST %s HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), len(data), data))
+
+    def test_malformed_requests_get_a_400(self):
+        for data in (b'{"password": "\xff"}', b"[" * 200_000, b'{"a":' * 50_000, b'{"password": "\\ud800"}',
+                     b'{"password": ' + b"9" * 5000 + b"}"):
+            self.assertEqual(self.send("/api/login", data), 400, data[:30])
+        self.assertEqual(self.raw(b"GET http://[ HTTP/1.1\r\n\r\n"), 400)
+        for length in (b"\xb2", b"9" * 5000, b"+1", b"1_0"):
+            request = b"POST /api/login HTTP/1.1\r\nContent-Length: " + length + b"\r\n\r\n"
+            self.assertEqual(self.raw(request), 400, length[:10])
+        self.assertEqual(self.tracebacks, [])
+
+    def test_values_out_of_range_get_a_400(self):
+        huge = 10**30
+        for field in ({"reply_to": huge}, {"reply_to": -huge}, {"reply_to": True}, {"kind": ["msg"]}, {"kind": {"a": 1}},
+                      {"meta": {"format": {"a": 1}}}, {"meta": {"format": ["markdown"]}}, {"body": "\ud800"}):
+            status, _ = self.api("POST", "/api/messages", {"author": "a", "body": "x", **field})
+            self.assertEqual(status, 400, field)
+        for path in (f"/api/messages?after={huge}", f"/api/messages?before={huge}", f"/api/inbox?agent=a&after={huge}"):
+            self.assertEqual(self.api("GET", path)[0], 400, path)
+        self.assertEqual(self.api("GET", f"/api/messages/{huge}")[0], 404)
+        self.assertEqual(self.api("POST", f"/api/tasks/{huge}/claim", {"agent": "a"})[0], 404)
+        self.assertEqual(self.tracebacks, [])
+
+    def test_an_unexpected_error_is_a_500_and_one_log_line(self):
+        out = io.StringIO()
+        with unittest.mock.patch.object(self.handler.store, "locks", side_effect=RuntimeError("disk\non fire")), \
+                contextlib.redirect_stdout(out):
+            status, err = self.api("GET", "/api/locks")
+        self.assertEqual((status, err), (500, {"error": "internal error; the server's log says more"}))
+        self.assertEqual(out.getvalue().count("\n"), 1, out.getvalue())
+        self.assertIn("RuntimeError", out.getvalue())
+        self.assertEqual(self.tracebacks, [])
+
+    def test_an_error_inside_an_answer_adds_no_second_one(self):
+        with unittest.mock.patch.object(self.handler.bus, "since", side_effect=RuntimeError("broken")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.handler.bus.publish("x", {})
+            with urllib.request.urlopen(self.url + "/api/events?since=0", timeout=10) as resp:
+                self.assertEqual(resp.read(), b"retry: 2000\n\n")
+
+    def test_a_task_action_that_fails_changes_nothing(self):
+        store, bus = self.handler.store, self.handler.bus
+        tid = self.say("boss", "job", kind="task")["id"]
+        before, seq = self.api("GET", "/api/state")[1], bus.current()
+        with unittest.mock.patch.object(server, "parse_mentions", side_effect=RuntimeError("halfway")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.api("POST", f"/api/tasks/{tid}/claim", {"agent": "w"})[0], 500)
+        self.assertEqual(bus.current(), seq, "something was announced that did not happen")
+        after = self.api("GET", "/api/state")[1]
+        self.assertEqual((after["tasks"], after["agents"]), (before["tasks"], before["agents"]))
+        self.assertFalse(store.db.in_transaction)
+        self.assertEqual(self.api("POST", f"/api/tasks/{tid}/claim", {"agent": "w"})[0], 200)
+
+    def test_a_change_waits_for_another_process_writing_to_the_database(self):
+        import sqlite3
+        mid = self.say("boss", "job", kind="task")["id"]
+        other = sqlite3.connect(Path(self.tmp.name) / "t.db", isolation_level=None, check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        other.execute("INSERT INTO settings VALUES ('x', 'y')")
+        threading.Timer(0.5, lambda: other.execute("COMMIT")).start()
+        self.assertEqual(self.api("POST", f"/api/tasks/{mid}/claim", {"agent": "w"})[0], 200)
+
+    def test_a_claim_is_announced_in_order(self):
+        tid = self.say("boss", "job", kind="task")["id"]
+        seq = self.handler.bus.current()
+        self.api("POST", f"/api/tasks/{tid}/claim", {"agent": "w"})
+        events, _ = self.handler.bus.since(seq)
+        self.assertEqual([kind for _, kind, _ in events], ["agent", "message", "message_update", "message_update"])
+        self.assertEqual(events[-1][2]["task"]["status"], "claimed")
+
+
 class LockTest(ServerCase):
     def test_lock_is_exclusive_until_released(self):
         s1, _ = self.api("POST", "/api/locks/deploy", {"agent": "a", "ttl": 60})
