@@ -6,7 +6,7 @@ import { taskStrip } from "./bay.js";
 import { inkOf, refresh, signal } from "./lines.js";
 
 const GROUP_GAP = 5 * 60; // seconds: consecutive posts by one author within this merge visually
-const STATUS_LABEL = { claim: "claimed", done: "done", fail: "failed", release: "released", reopen: "reopened" };
+const STATUS_LABEL = new Map([["claim", "claimed"], ["done", "done"], ["fail", "failed"], ["release", "released"], ["reopen", "reopened"]]);
 
 let hooks = { onReply: () => {}, onRevealTask: () => {}, onRef: () => {}, onView: () => {}, onLeap: () => {}, onJumpToEnd: () => {} };
 
@@ -198,8 +198,8 @@ function threadCount(msg) {
 
 function systemBody(msg) {
   const action = msg.meta?.action;
-  const label = STATUS_LABEL[action] || msg.kind;
-  const pillClass = { claim: "claimed", done: "done", fail: "failed" }[action] || "note";
+  const label = STATUS_LABEL.get(action) || msg.kind;
+  const pillClass = ["claim", "done", "fail"].includes(action) ? label : "note";
   const ctx = { me: state.me, onRef: hooks.onRef };
   const body = msg.body.replace(/^(claimed|reopened|released) #\d+/, "$1"); // rows from before ids moved out
   const text = body === label || body.startsWith(`${label}:`) ? body.slice(label.length + 1).trim() : body;
@@ -258,8 +258,19 @@ function continues(prev, msg) {
   );
 }
 
+/** A message as a row of the log; one that cannot be drawn is shown as plain text, so that it does
+    not take the rest of the channel with it. */
 function messageNode(msg, prev) {
-  const sys = msg.meta?.task && (msg.kind === "status" || msg.kind === "result");
+  try {
+    return messageRow(msg, prev);
+  } catch (err) {
+    console.error(`message #${msg.id} cannot be drawn`, err);
+    return messageRow({ ...msg, kind: "msg", meta: null }, prev, h("div", { class: "body" }, h("p", {}, msg.body)));
+  }
+}
+
+function messageRow(msg, prev, body = null) {
+  const sys = Number.isInteger(msg.meta?.task) && (msg.kind === "status" || msg.kind === "result");
   const classes = ["msg", `kind-${msg.kind}`];
   if (sys) classes.push("sys");
   if (msg.id !== dividerId && !isForMe(msg) && continues(prev, msg)) classes.push("cont");
@@ -270,7 +281,7 @@ function messageNode(msg, prev) {
     stopNode(),
     sys ? null : metaNode(msg),
     !sys && msg.reply_to ? replyLine(msg) : null,
-    sys ? systemBody(msg) : bodyNode(msg),
+    body || (sys ? systemBody(msg) : bodyNode(msg)),
     threadCount(msg),
     actionsNode(msg),
   );

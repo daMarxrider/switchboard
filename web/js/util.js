@@ -205,7 +205,7 @@ function table(lines, i, ctx) {
   return [node, j];
 }
 
-function list(lines, i, ctx) {
+function list(lines, i, ctx, depth) {
   const first = lines[i].match(ITEM_RE);
   const indent = first[1].length;
   const ordered = /\d/.test(first[2]);
@@ -232,7 +232,7 @@ function list(lines, i, ctx) {
     }
     const task = body[0].match(/^\[([ xX])\]\s+(.*)$/s);
     if (task) body[0] = task[2];
-    const content = blocks(body, ctx, true);
+    const content = blocks(body, ctx, depth + 1, true);
     items.push(
       h("li", task ? { class: "task-item" } : {}, task ? h("input", { type: "checkbox", disabled: true, checked: task[1] !== " " }) : null, content),
     );
@@ -241,7 +241,10 @@ function list(lines, i, ctx) {
   return [h(ordered ? "ol" : "ul", ordered && start !== 1 ? { start } : {}, items), j];
 }
 
-function blocks(lines, ctx, tight = false) {
+const MAX_DEPTH = 20; // lists and quotes inside each other; what is deeper stays as it was typed
+
+function blocks(lines, ctx, depth = 0, tight = false) {
+  if (depth > MAX_DEPTH) return [h("p", {}, lines.join("\n"))];
   const out = [];
   let i = 0;
   while (i < lines.length) {
@@ -272,11 +275,11 @@ function blocks(lines, ctx, tight = false) {
     if (QUOTE_RE.test(line)) {
       const quoted = [];
       while (i < lines.length && QUOTE_RE.test(lines[i])) quoted.push(lines[i++].replace(QUOTE_RE, ""));
-      out.push(h("blockquote", {}, blocks(quoted, ctx)));
+      out.push(h("blockquote", {}, blocks(quoted, ctx, depth + 1)));
       continue;
     }
     if (ITEM_RE.test(line)) {
-      const [node, next] = list(lines, i, ctx);
+      const [node, next] = list(lines, i, ctx, depth);
       out.push(node);
       i = next;
       continue;
