@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -319,6 +320,14 @@ def in_path(name: str) -> str:
     return urllib.parse.quote(name, safe=":")
 
 
+MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9_.:/-]*)")  # as in server.py
+
+
+def mentions(text: str, agent: str) -> bool:
+    """Whether the server finds a mention of exactly this agent in `text`."""
+    return agent in (name.rstrip(".:,/-") for name in MENTION_RE.findall(text))
+
+
 # ---- long-poll helper -----------------------------------------------------------
 
 
@@ -595,7 +604,7 @@ def _latest_reply(c: Client, mid: int) -> int:
 def cmd_ask(c: Client, args) -> None:
     """Post a question (optionally to someone) and wait for the first reply in its thread."""
     text = read_body(args.text)
-    if args.to and f"@{args.to}" not in text:
+    if args.to and not mentions(text, args.to):
         text = f"@{args.to} {text}"
     body = {"author": c.agent, "machine": machine_name(), "body": text, "channel": args.channel}
     if args.md:

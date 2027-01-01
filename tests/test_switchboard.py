@@ -938,6 +938,23 @@ class LockTest(ServerCase):
 
 
 class AskAndEventsTest(ServerCase):
+    def test_ask_mentions_the_agent_unless_the_text_does(self):
+        for text, posted in (
+            ("is @b:app2 done?", "@b:app is @b:app2 done?"),
+            ("is @b:app/x done?", "@b:app is @b:app/x done?"),
+            ("@b:app: are you done?", "@b:app: are you done?"),
+            ("done, @b:app?", "done, @b:app?"),
+            ("done?", "@b:app done?"),
+        ):
+            with self.subTest(text):
+                out = self.cli("a", "--json", "ask", "--to", "b:app", "--timeout", "0", text)[1]
+                question = json.loads(out)["question"]
+                self.assertEqual(question["body"], posted)
+                self.assertIn("b:app", question["mentions"])
+
+    def test_sb_and_the_server_find_the_same_mentions(self):
+        self.assertEqual(sb.MENTION_RE.pattern, server.MENTION_RE.pattern)
+
     def test_cli_ask_returns_first_reply(self):
         def answer():
             time.sleep(0.4)
