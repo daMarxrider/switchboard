@@ -107,7 +107,8 @@ mv /etc/systemd/system/switchboard.service.tmp /etc/systemd/system/switchboard.s
 
 # Let the service user (and the agents running as it) restart only this service without a password,
 # so code-only updates can be deployed with `git pull && sudo systemctl restart switchboard`.
-rule="$SB_USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart switchboard, /usr/bin/systemctl status switchboard"
+# `systemctl status switchboard` needs no root.
+rule="$SB_USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart switchboard"
 printf '%s\n' "$rule" > /etc/sudoers.d/switchboard.tmp
 chmod 440 /etc/sudoers.d/switchboard.tmp
 visudo -cf /etc/sudoers.d/switchboard.tmp >/dev/null
