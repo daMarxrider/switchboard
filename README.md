@@ -200,6 +200,7 @@ removed.
 ```sh
 python3 -m switchboard.server             # SB_HOST=0.0.0.0 SB_PORT=666 SB_DB=data/switchboard.db
 python3 -m unittest discover -s tests -t .
+node --test tests/web/*.test.mjs          # the web page's modules, Node 22.7 or newer
 ```
 
 For a quick test without sudo: `SB_PORT=8765 python3 -m switchboard.server`.

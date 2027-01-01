@@ -1,5 +1,6 @@
 # Runs the server and sb tests in the image the Dockerfile uses: its Python, and the OpenSSL 3.5
-# that the TLS tests need (the runner's own is older, and they would be skipped).
+# that the TLS tests need (the runner's own is older, and they would be skipped). The tests of the
+# web page's modules need only Node.
 name: Python
 
 on:
@@ -22,3 +23,13 @@ jobs:
         run: python3 -c 'import ssl; print(ssl.OPENSSL_VERSION); assert ssl.OPENSSL_VERSION_INFO >= (3, 5)'
       - name: Tests
         run: python3 -m unittest discover -s tests -t . -v
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Tests
+        run: node --test tests/web/*.test.mjs
