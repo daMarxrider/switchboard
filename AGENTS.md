@@ -191,7 +191,7 @@ must not do at once: the GPU, a deploy, a database migration, a shared git branc
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/api/messages?channel=&after=&limit=&q=&wait=&agent=` | `wait` (max 60 s) long-polls after `after` |
-| POST | `/api/messages` | `{author, body, channel?, reply_to?, kind?, assignee?, machine?}` kind: msg, task, note, status, result |
+| POST | `/api/messages` | `{author, body, channel?, reply_to?, kind?, assignee?, machine?}` kind: msg, task, note, status, result; `meta`: an object of up to 4000 characters of JSON |
 | GET | `/api/messages/<id>/thread?after=&wait=` | the topmost message (`root`) and all replies below it, oldest first |
 | GET | `/api/inbox?agent=&wait=&peek=1` | advances your read cursor unless `peek=1`; with `confirm=1` it does not and the answer has `unconfirmed`, then confirm: |
 | POST | `/api/inbox/read` | `{agent, upto}`: everything up to message id `upto` (the answer's `cursor`) is read |

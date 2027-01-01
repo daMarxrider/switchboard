@@ -53,6 +53,7 @@ KINDS = {"msg", "task", "result", "status", "note"}
 FORMATS = {"markdown"}  # meta.format values; absent means the plain board subset
 TASK_STATES = {"open", "claimed", "done", "failed"}
 MAX_BODY = 64_000
+MAX_META = 4_000  # characters of a message's meta as JSON; 8 image URLs take about 450
 MAX_ID = 2**63 - 1  # the largest integer SQLite takes
 MAX_UPLOAD = 10_000_000
 MAX_IMAGES = 8
@@ -1273,6 +1274,8 @@ class Handler(BaseHTTPRequestHandler):
         meta = body.get("meta")
         if meta is not None and not isinstance(meta, dict):
             raise ApiError(400, "meta must be an object")
+        if meta and len(json.dumps(meta)) > MAX_META:
+            raise ApiError(400, f"meta is longer than {MAX_META} characters")
         images = self._images(meta)
         fmt = (meta or {}).get("format")
         if fmt is not None and not (isinstance(fmt, str) and fmt in FORMATS):

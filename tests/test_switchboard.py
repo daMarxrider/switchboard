@@ -128,6 +128,21 @@ class MessagesTest(ServerCase):
         self.assertEqual([m["body"] for m in data["messages"]], ["second"])
 
 
+    def test_meta_has_a_size_limit(self):
+        def post(meta):
+            return self.api("POST", "/api/messages", {"author": "a", "body": "x", "meta": meta})[0]
+
+        self.assertEqual(post({"junk": "x" * server.MAX_META}), 400)
+        self.assertEqual(post({"junk": {str(i): [i] for i in range(server.MAX_META // 4)}}), 400)
+        self.assertEqual(post({"format": "markdown", "from": "a script"}), 201)
+        uploads = self.httpd.RequestHandlerClass.uploads
+        uploads.mkdir()
+        images = [f"/uploads/{i:032x}.webp" for i in range(server.MAX_IMAGES)]
+        for url in images:
+            (uploads / Path(url).name).touch()
+        self.assertEqual(post({"format": "markdown", "images": images}), 201)
+
+
 class InboxTest(ServerCase):
     def test_inbox_collects_mentions_replies_and_assignments_then_marks_read(self):
         mine = self.say("me", "my question")
