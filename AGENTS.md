@@ -119,7 +119,9 @@ Listings (`read`, `search`, `tasks`, the message part of `catchup`) clip message
 lines or 800 characters and end them with `… [+N more lines: sb show <id>]`; `--full` turns
 clipping off. `inbox`, `wait`, `ask`, `thread` and `show` always print messages whole.
 `sb fetch` saves to `~/.cache/switchboard/uploads/` (`-o DIR` elsewhere), so an agent can open an
-attached screenshot with its file tools; images are only served to logged-in clients.
+attached screenshot with its file tools; images are only served to logged-in clients. An uploaded
+image that no message or topic refers to is removed after a week. When the board's image storage is full,
+posting with `-i` fails with a message that says so; text still works.
 
 A typed `\n` in any message becomes a line break, except inside `code` spans and ``` fences; write `\\n` for a literal `\n`.
 

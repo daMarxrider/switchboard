@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -135,7 +136,7 @@ class MessagesTest(ServerCase):
         self.assertEqual(post({"junk": "x" * server.MAX_META}), 400)
         self.assertEqual(post({"junk": {str(i): [i] for i in range(server.MAX_META // 4)}}), 400)
         self.assertEqual(post({"format": "markdown", "from": "a script"}), 201)
-        uploads = self.httpd.RequestHandlerClass.uploads
+        uploads = self.httpd.RequestHandlerClass.uploads.folder
         uploads.mkdir()
         images = [f"/uploads/{i:032x}.webp" for i in range(server.MAX_IMAGES)]
         for url in images:
@@ -393,8 +394,75 @@ class ImageTest(ServerCase):
                 t.join()
         self.assertEqual([status for status, _ in results], [201, 201])
         self.assertEqual(results[0], results[1])
-        stored = [p.name for p in self.httpd.RequestHandlerClass.uploads.iterdir()]
+        stored = [p.name for p in self.httpd.RequestHandlerClass.uploads.folder.iterdir()]
         self.assertEqual(stored, [Path(results[0][1]["url"]).name])
+
+    def test_an_upload_that_breaks_off_is_refused_and_not_stored(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/api/uploads")
+        conn.putheader("Content-Type", "image/png")
+        conn.putheader("Content-Length", "1000")
+        conn.endheaders(PNG)
+        conn.sock.shutdown(socket.SHUT_WR)
+        response = conn.getresponse()
+        self.assertEqual(response.status, 400)
+        self.assertIn("incomplete upload", json.loads(response.read())["error"])
+        self.assertFalse((Path(self.tmp.name) / "uploads").exists())
+
+    def stored(self):
+        return sorted(p.name for p in (Path(self.tmp.name) / "uploads").iterdir())
+
+    def test_uploads_together_have_a_limit(self):
+        self.httpd.RequestHandlerClass.uploads.max_mb = 1
+        big = PNG + bytes(600_000)
+        self.assertEqual(self.upload(big)[0], 201)
+        status, err = self.upload(big + b"x")
+        self.assertEqual(status, 507)
+        self.assertIn("image storage is full (1 MB)", err["error"])
+        self.assertEqual(len(self.stored()), 1)
+        self.assertEqual(self.upload(big)[0], 201)  # the one that is there needs no more room
+        self.assertEqual(self.upload(PNG)[0], 201)  # and a small one still fits
+        path = Path(self.tmp.name) / "shot.png"
+        path.write_bytes(big + b"x")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            sb.main(["--url", self.url, "--as", "a", "post", "-i", str(path), "look"])
+        self.assertIn("image storage is full", err.getvalue())
+        self.say("a", "text still works")
+
+    def age(self, name, seconds):
+        then = time.time() - seconds
+        os.utime(Path(self.tmp.name) / "uploads" / name, (then, then))
+
+    def test_images_that_no_message_uses_are_removed_after_a_while(self):
+        names = {}
+        for what in ("attached", "linked", "topic", "unused", "fresh", "again"):
+            names[what] = Path(self.upload(PNG + what.encode())[1]["url"]).name
+        self.say("a", "", meta={"images": ["/uploads/" + names["attached"]]})
+        self.say("a", f"see {self.url}/uploads/{names['linked']}")
+        self.api("POST", "/api/channels/dev", {"agent": "a", "topic": f"{self.url}/uploads/{names['topic']}"})
+        folder = Path(self.tmp.name) / "uploads"
+        for extra in ("f" * 32 + ".part", "notes.txt"):  # left by an older server; not an upload
+            (folder / extra).write_bytes(b"x")
+        for name in self.stored():
+            self.age(name, server.UNUSED_UPLOAD_TTL + 60)
+        self.age(names["fresh"], server.UNUSED_UPLOAD_TTL - 60)
+        self.upload(PNG + b"again")  # not due yet: the last look was just now
+        self.assertIn(names["unused"], self.stored())
+        self.httpd.RequestHandlerClass.uploads.next_sweep = 0.0
+        new = Path(self.upload(PNG + b"new")[1]["url"]).name
+        kept = [names[w] for w in ("attached", "linked", "topic", "fresh", "again")]
+        self.assertEqual(self.stored(), sorted([*kept, new, "notes.txt"]))
+
+    def test_uploads_limit_setting_is_checked(self):
+        for value in ("0", "-5", "lots", "1.5"):
+            with (
+                self.subTest(value),
+                unittest.mock.patch.dict(os.environ, {"SB_UPLOADS_MB": value}),
+                self.assertRaisesRegex(SystemExit, "SB_UPLOADS_MB"),
+            ):
+                server.main()
 
     def test_message_can_carry_only_images(self):
         _, up = self.upload(PNG)
