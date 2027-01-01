@@ -548,6 +548,32 @@ class AgentErgonomicsTest(ServerCase):
         self.assertIn("hello", out)
         self.assertIn("== inbox (1)", out)
 
+    def test_catchup_shows_the_newest_of_very_many_new_messages(self):
+        self.cli("me:a", "catchup")
+        self.fill_channel(1203)
+        self.say("me:a", "my own")
+        _, out = self.cli("me:a", "catchup")
+        self.assertIn("n1202", out)
+        self.assertIn("n1188", out)
+        self.assertNotIn("n1187", out)
+        self.assertIn("(+1188 older:", out)
+        self.assertNotIn("x:a", self.cli("me:a", "catchup")[1].split("== locks")[0])
+
+    def test_the_hint_of_catchup_lists_every_skipped_message(self):
+        self.cli("me:a", "catchup")
+        self.fill_channel(30)
+        self.say("me:a", "my own")
+        _, out = self.cli("me:a", "catchup")
+        [hint] = [ln for ln in out.splitlines() if "older: sb " in ln]
+        _, listed = self.cli("me:a", *hint.split("older: sb ")[1].rstrip(")").split())
+        for i in range(30):
+            self.assertIn(f": n{i}\n", listed)
+
+    def fill_channel(self, count):
+        db = self.httpd.RequestHandlerClass.store.db
+        db.executemany("INSERT INTO messages(channel, author, body, created_at) VALUES ('general', 'x:a', ?, 0)",
+                       [(f"n{i}",) for i in range(count)])
+
     def test_catchup_caps_new_messages_and_says_how_many_it_skipped(self):
         self.cli("me", "catchup")
         for i in range(5):
