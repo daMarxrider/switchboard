@@ -1399,6 +1399,16 @@ class ClientInstallerTest(OwnCertCase):
                 self.assertEqual(admin.client_address(pem, given), expected)
 
 
+class SudoRuleTest(unittest.TestCase):
+    def test_the_service_user_may_only_restart_the_service(self):
+        """The rule deploy/install.sh writes, as the shell there puts it together."""
+        script = (ROOT / "deploy" / "install.sh").read_text()
+        [line] = [ln for ln in script.splitlines() if ln.startswith("rule=")]
+        rule = subprocess.run(["sh", "-c", f"SB_USER=me; {line}; printf %s \"$rule\""],
+                              capture_output=True, text=True, check=True).stdout
+        self.assertEqual(rule, "me ALL=(root) NOPASSWD: /usr/bin/systemctl restart switchboard")
+
+
 class BoardUrlTest(unittest.TestCase):
     """sb has no built-in board address: --url, $SB_URL, then the url file from setup."""
 
