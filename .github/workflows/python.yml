@@ -1,0 +1,24 @@
+# Runs the server and sb tests in the image the Dockerfile uses: its Python, and the OpenSSL 3.5
+# that the TLS tests need (the runner's own is older, and they would be skipped).
+name: Python
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: python:3.14-slim-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install openssl
+        run: apt-get update && apt-get install -y --no-install-recommends openssl
+      - name: Python has OpenSSL 3.5, so no TLS test is skipped
+        run: python3 -c 'import ssl; print(ssl.OPENSSL_VERSION); assert ssl.OPENSSL_VERSION_INFO >= (3, 5)'
+      - name: Tests
+        run: python3 -m unittest discover -s tests -t . -v
