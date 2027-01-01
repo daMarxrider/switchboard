@@ -298,6 +298,23 @@ export function markdown(text, ctx) {
   return h("div", { class: "md" }, blocks(text.replace(/\r\n?/g, "\n").split("\n"), { ...ctx, md: true }));
 }
 
+function imagesNode(images) {
+  if (!Array.isArray(images) || !images.length) return null;
+  return h(
+    "div",
+    { class: "images" },
+    images.map((url) =>
+      h("a", { href: url, target: "_blank", rel: "noopener" }, h("img", { src: url, alt: "Attached image", loading: "lazy" })),
+    ),
+  );
+}
+
+/** What a message or task says: its text, as markdown if it asks for that, and its images. */
+export function messageContent(msg, ctx) {
+  const text = msg.meta?.format === "markdown" ? markdown : richText;
+  return [msg.body ? text(msg.body, ctx) : null, imagesNode(msg.meta?.images)].flat();
+}
+
 export function firstLine(text, max = 90) {
   const line = text.trim().split("\n")[0];
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;

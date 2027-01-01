@@ -1,7 +1,7 @@
 // The transcript pane: message log for the current channel.
 
 import { state, findMessage } from "./store.js";
-import { $, h, icon, clock, dayLabel, richText, markdown, firstLine, reducedMotion } from "./util.js";
+import { $, h, icon, clock, dayLabel, richText, messageContent, firstLine, reducedMotion } from "./util.js";
 import { taskStrip } from "./bay.js";
 import { inkOf, refresh, signal } from "./lines.js";
 
@@ -227,23 +227,7 @@ function bodyNode(msg) {
   if (msg.kind === "task") {
     return h("div", { class: "body" }, taskStrip(msg, { compact: true, onOpen: () => hooks.onRevealTask(msg.id) }));
   }
-  return h(
-    "div",
-    { class: "body" },
-    msg.body ? (msg.meta?.format === "markdown" ? markdown : richText)(msg.body, { me: state.me, onRef: hooks.onRef }) : null,
-    imagesNode(msg.meta?.images),
-  );
-}
-
-function imagesNode(images) {
-  if (!Array.isArray(images) || !images.length) return null;
-  return h(
-    "div",
-    { class: "images" },
-    images.map((url) =>
-      h("a", { href: url, target: "_blank", rel: "noopener" }, h("img", { src: url, alt: "Attached image", loading: "lazy" })),
-    ),
-  );
+  return h("div", { class: "body" }, messageContent(msg, { me: state.me, onRef: hooks.onRef }));
 }
 
 function continues(prev, msg) {

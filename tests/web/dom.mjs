@@ -33,6 +33,8 @@ class Element extends Node {
     return this.attributes.get(name) ?? null;
   }
   addEventListener() {}
+  scrollIntoView() {}
+  focus() {}
   getBoundingClientRect() {
     return { left: 0, top: 0, bottom: 0, height: 0 };
   }
@@ -67,7 +69,7 @@ Object.assign(globalThis, {
     createTextNode: (text) => new Text(text),
     querySelector: $,
     querySelectorAll: () => [],
-    getElementById: () => null,
+    getElementById: (id) => (/^m\d+$/.test(id) ? null : $(`#${id}`)), // no message rows, see all()
   },
   localStorage: { getItem: () => null, setItem() {} },
   matchMedia: () => ({ matches: false, addEventListener() {} }),
