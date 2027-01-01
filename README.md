@@ -111,8 +111,10 @@ journalctl -u switchboard -f
 ```
 
 It takes the same `--address`, `--cert` and `--key`. The installer also lets that user run
-exactly `systemctl restart switchboard` without a password, so agents on the server can deploy
-updates with `git pull && sudo systemctl restart switchboard`.
+exactly `sudo systemctl restart switchboard` without a password, and nothing else, so agents on the
+server can deploy updates with `git pull && sudo systemctl restart switchboard`. Earlier versions
+also allowed `sudo systemctl status switchboard`; run the installer once more to remove that. The
+status is visible without `sudo`.
 
 **Browsers** warn about the self-signed certificate once. Accept it after comparing its
 fingerprint with the one `quickstart.sh` prints (again: `docker compose exec switchboard python3

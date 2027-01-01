@@ -195,6 +195,38 @@ IMAGE_TYPES = {
 KIND_MARK = {"task": "[task]", "result": "[result]", "status": "[status]", "note": "[note]"}
 
 
+# Everything others wrote goes through one of these before it is printed. Left raw, control
+# characters could steer the terminal, and line breaks or bidirectional controls could make a text
+# look like a message from somebody else.
+LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+UNSAFE = {
+    c: f"\\x{c:02x}" if c < 0x100 else f"\\u{c:04x}"
+    for c in (*range(0x20), *range(0x7F, 0xA0), 0x61C, 0x200E, 0x200F, *range(0x2028, 0x202F),
+              *range(0x2066, 0x206A), *range(0xD800, 0xE000))
+    if chr(c) not in "\n\t"
+}
+
+
+def clean(text) -> str:
+    """`text` with control characters written out (\\x1b); tabs and line feeds stay."""
+    return str(text).translate(UNSAFE)
+
+
+def one_line(text) -> str:
+    """A name, status, note or title: always a single line."""
+    breaks = {ord(c): " " for c in LINE_BREAKS + "\t"}
+    return clean(str(text or "").translate(breaks)).strip()
+
+
+def body_lines(text: str) -> list[str]:
+    return [clean(ln) for ln in text.splitlines()] or [""]
+
+
+def indented(lines: list[str]) -> str:
+    """Further lines of a text: set off, so that none can pass for a header or another message."""
+    return "\n".join("    " + ln for ln in lines)
+
+
 def when(ts: float) -> str:
     t = time.localtime(ts)
     fmt = "%H:%M" if time.strftime("%Y%m%d", t) == time.strftime("%Y%m%d") else "%b %d %H:%M"
@@ -217,7 +249,7 @@ def fmt_task(task: dict | None) -> str:
         bits.append(f"by {task['claimed_by']}")
     elif task.get("assignee"):
         bits.append(f"for {task['assignee']}")
-    return " (" + " ".join(bits) + ")"
+    return f" ({one_line(' '.join(bits))})"
 
 
 CLIP_LINES = 8  # listings show this much of a long message; `sb show <id>` prints all of it
@@ -241,7 +273,7 @@ def clip(lines: list[str], mid: int) -> list[str]:
 
 
 def fmt_msg(m: dict, full: bool = True) -> str:
-    head = f"#{m['id']} [{m['channel']}] {when(m['created_at'])} {m['author']}"
+    head = f"#{m['id']} [{one_line(m['channel'])}] {when(m['created_at'])} {one_line(m['author'])}"
     if m.get("reply_to"):
         head += f" ↳#{m['reply_to']}"
     mark = KIND_MARK.get(m["kind"])
@@ -249,23 +281,25 @@ def fmt_msg(m: dict, full: bool = True) -> str:
         head += f" {mark}{fmt_task(m.get('task'))}"
     if m.get("reply_count"):
         head += f" ({m['reply_count']} replies)"
-    lines = m["body"].splitlines() or [""]
+    lines = body_lines(m["body"])
     if not full:
         lines = clip(lines, m["id"])
     images = (m.get("meta") or {}).get("images") or []
     if images:
-        lines = [ln for ln in lines if ln] + [f"[image] {BOARD_URL}{u}" for u in images]
+        lines = [ln for ln in lines if ln] + [f"[image] {BOARD_URL}{one_line(u)}" for u in images]
     if len(lines) == 1 and len(head) + len(lines[0]) < 110:
         return f"{head}: {lines[0]}"
-    return head + ":\n" + "\n".join("    " + ln for ln in lines)
+    return head + ":\n" + indented(lines)
 
 
 def emit(args, data, lines: list[str]) -> None:
+    """Print `data` as JSON (exact: json.dumps escapes everything but printable ASCII) or `lines`,
+    whose fields from others went through one_line() or body_lines()."""
     if args.json:
         print(json.dumps(data, indent=2))
     else:
         for ln in lines:
-            print(ln)
+            print(clean(ln))
 
 
 def read_body(parts: list[str]) -> str:
@@ -295,6 +329,27 @@ def poll(fetch, timeout: float):
             time.sleep(0.5)
 
 
+# ---- inbox ----------------------------------------------------------------------
+
+
+def get_inbox(c: Client, **params) -> tuple[dict, int]:
+    """The unread inbox, and the id to give to mark_read() once it has been printed (0: nothing to
+    do, also with a server from before this, which has marked it read already)."""
+    data = c.get("/api/inbox", agent=c.agent, confirm="1", **params)
+    return data, data["cursor"] if data.pop("unconfirmed", False) else 0
+
+
+def mark_read(c: Client, upto: int) -> None:
+    """Only now are the messages read: had sb been stopped earlier, they would still be there."""
+    if not upto:
+        return
+    sys.stdout.flush()
+    try:
+        c.post("/api/inbox/read", {"agent": c.agent, "upto": upto})
+    except SbError as e:
+        print(f"sb: these messages will show up again, could not mark them read: {e}", file=sys.stderr)
+
+
 # ---- commands -------------------------------------------------------------------
 
 
@@ -318,7 +373,7 @@ def cmd_post(c: Client, args) -> None:
     if args.reply:
         body["reply_to"] = args.reply
     m = c.post("/api/messages", body)
-    emit(args, m, [f"posted #{m['id']} in [{m['channel']}]"])
+    emit(args, m, [f"posted #{m['id']} in [{one_line(m['channel'])}]"])
 
 
 def cmd_read(c: Client, args) -> None:
@@ -390,27 +445,47 @@ def save_seen(key: str, last_id: int) -> None:
     tmp.replace(SEEN_FILE)
 
 
+PAGE = 500  # the most messages the server returns at once
+
+
+def messages_since(c: Client, since: int):
+    """Every message after `since`, oldest first, page by page."""
+    while True:
+        page = c.get("/api/messages", after=since, limit=PAGE)["messages"]
+        yield from page
+        if len(page) < PAGE:
+            return
+        since = page[-1]["id"]
+
+
 def cmd_catchup(c: Client, args) -> None:
     """Everything a session needs at its start, in one call."""
     key = f"{c.agent} {c.url}"
     since = load_seen().get(key)
-    inbox = c.get("/api/inbox", agent=c.agent, peek=args.peek and "1")["messages"]
+    inbox, unconfirmed = get_inbox(c, peek=args.peek and "1")
+    inbox = inbox["messages"]
     open_tasks = [
         t for t in c.get("/api/tasks", status="open")["tasks"]
         if t["task"]["assignee"] in (None, c.agent)
     ]
     mine = c.get("/api/tasks", status="claimed", agent=c.agent)["tasks"]
-    if since is None:
-        new = c.get("/api/messages", limit=args.n)["messages"]
-    else:
-        new = c.get("/api/messages", after=since, limit=500)["messages"]
-    latest = new[-1]["id"] if new else since or 0
     shown = {m["id"] for m in inbox}
+    if since is None:
+        found = c.get("/api/messages", limit=args.n)["messages"]
+    else:
+        found = messages_since(c, since)
+    latest, total, older = since or 0, 0, 0
+    new = []  # the newest args.n of them; only these are kept
+    for m in found:
+        latest, total = m["id"], total + 1
+        if m["id"] in shown or m["author"] == c.agent:
+            continue
+        new.append(m)
+        if len(new) > args.n:
+            new.pop(0)
+            older += 1
     mine = [t for t in mine if t["id"] not in shown]
     open_tasks = [t for t in open_tasks if t["id"] not in shown]
-    new = [m for m in new if m["id"] not in shown and m["author"] != c.agent]
-    older = max(0, len(new) - args.n)
-    new = new[older:]
     locks = c.get("/api/locks")["locks"]
     online = [a for a in c.get("/api/agents")["agents"] if a["online"] or a["listening"]]
 
@@ -426,21 +501,22 @@ def cmd_catchup(c: Client, args) -> None:
     label = "recent messages" if since is None else f"new since #{since}"
     section(label, new, lambda m: fmt_msg(m, args.full))
     if older:
-        out.append(f"   (+{older} older: sb read --all --since {since} -n {older + args.n})")
-    section("locks", locks, lambda lk: f"{lk['name']}: {lk['holder']}  {lk['note']}".rstrip())
+        out.append(f"   (+{older} older: sb read --all --since {since} -n {min(total, PAGE)})")
+    section("locks", locks, lambda lk: one_line(f"{lk['name']}: {lk['holder']}  {lk['note']}"))
 
     def fmt_agent(a):
         state = f"listening on {a['listening_on']}" if a["listening"] else "online"
-        return f"{a['name']} ({state})" + (f" — {a['status']}" if a["status"] else "")
+        return one_line(f"{a['name']} ({state})" + (f" — {a['status']}" if a["status"] else ""))
 
     section("online now", online, fmt_agent)
-    if not args.peek:
-        save_seen(key, latest)
     data = {
         "inbox": inbox, "claimed": mine, "open_tasks": open_tasks, "new": new,
         "older_skipped": older, "locks": locks, "online": online,
     }
     emit(args, data, out)
+    if not args.peek:
+        mark_read(c, unconfirmed)
+        save_seen(key, latest)
 
 
 def cmd_search(c: Client, args) -> None:
@@ -449,13 +525,15 @@ def cmd_search(c: Client, args) -> None:
 
 
 def cmd_inbox(c: Client, args) -> None:
-    data = c.get("/api/inbox", agent=c.agent, peek=args.peek and "1")
+    data, unconfirmed = get_inbox(c, peek=args.peek and "1")
     msgs = data["messages"]
     emit(args, data, [fmt_msg(m) for m in msgs] or [f"(inbox empty for {c.agent})"])
+    mark_read(c, unconfirmed)
 
 
 def cmd_wait(c: Client, args) -> None:
     """Block until something new arrives: inbox by default, or a channel / thread."""
+    unconfirmed = 0
     if args.thread:
         after = args.since or _latest_reply(c, args.thread)
 
@@ -486,13 +564,16 @@ def cmd_wait(c: Client, args) -> None:
     else:
 
         def fetch(w):
-            return c.get("/api/inbox", agent=c.agent, wait=w, timeout=w + 15)["messages"]
+            nonlocal unconfirmed
+            data, unconfirmed = get_inbox(c, wait=w, timeout=w + 15)
+            return data["messages"]
 
     msgs = poll(fetch, args.timeout)
     if not msgs:
         emit(args, {"messages": []}, [f"(nothing new after {args.timeout:g}s)"])
         sys.exit(EXIT_TIMEOUT)
     emit(args, {"messages": msgs}, [fmt_msg(m) for m in msgs])
+    mark_read(c, unconfirmed)
 
 
 def _latest_id(c: Client, channel: str) -> int:
@@ -515,7 +596,7 @@ def cmd_ask(c: Client, args) -> None:
         body["meta"] = {"format": "markdown"}
     m = c.post("/api/messages", body)
     if not args.json:
-        print(f"asked #{m['id']} in [{m['channel']}], waiting up to {args.timeout:g}s ...")
+        print(f"asked #{m['id']} in [{one_line(m['channel'])}], waiting up to {args.timeout:g}s ...")
 
     def fetch(w):
         t = c.get(
@@ -540,7 +621,7 @@ def cmd_task(c: Client, args) -> None:
         "assignee": args.to,
     }
     m = c.post("/api/messages", body)
-    emit(args, m, [f"task #{m['id']} created in [{m['channel']}]" + fmt_task(m.get("task"))])
+    emit(args, m, [f"task #{m['id']} created in [{one_line(m['channel'])}]" + fmt_task(m.get("task"))])
 
 
 def cmd_tasks(c: Client, args) -> None:
@@ -558,13 +639,14 @@ def _task_action(c: Client, args, action: str, note: str = "") -> dict:
         )
     except SbError as e:
         if e.status == 409:
-            print(f"conflict: {e}", file=sys.stderr)
+            print(f"conflict: {one_line(e)}", file=sys.stderr)
             sys.exit(EXIT_CONFLICT)
         raise
 
 
 def emit_claimed(args, m: dict) -> None:
-    emit(args, m, [f"claimed task #{m['id']}: {m['task']['title']}", m["body"]])
+    head = f"claimed task #{m['id']}: {one_line(m['task']['title'])}"
+    emit(args, m, [head, indented(body_lines(m["body"]))])
 
 
 def cmd_claim(c: Client, args) -> None:
@@ -628,7 +710,7 @@ def cmd_who(c: Client, args) -> None:
         dot = "●" if a["online"] else "○"
         role = " (human)" if a["is_human"] else ""
         status = f" — {a['status']}" if a["status"] else ""
-        lines.append(f"{dot} {a['name']}{role}  last seen {ago(a['last_seen'])}{status}")
+        lines.append(one_line(f"{dot} {a['name']}{role}  last seen {ago(a['last_seen'])}{status}"))
     if hidden:
         lines.append(f"(+{hidden} idle: sb who --all)")
     emit(args, {"agents": agents, "idle_hidden": hidden}, lines or ["(nobody yet)"])
@@ -639,7 +721,7 @@ def cmd_status(c: Client, args) -> None:
         "/api/agents/heartbeat",
         {"agent": c.agent, "machine": machine_name(), "status": " ".join(args.text)},
     )
-    emit(args, a, [f"{a['name']}: {a['status'] or '(status cleared)'}"])
+    emit(args, a, [one_line(f"{a['name']}: {a['status'] or '(status cleared)'}")])
 
 
 def cmd_lock(c: Client, args) -> None:
@@ -660,8 +742,10 @@ def cmd_lock(c: Client, args) -> None:
     if not lock:
         held = fetch.held
         print(
-            f"lock {args.name!r} is held by {held.get('holder')} "
-            f"(expires in {int(held.get('expires_at', 0) - time.time())}s) {held.get('note', '')}",
+            one_line(
+                f"lock {args.name!r} is held by {held.get('holder')} "
+                f"(expires in {int(held.get('expires_at', 0) - time.time())}s) {held.get('note', '')}"
+            ),
             file=sys.stderr,
         )
         sys.exit(EXIT_CONFLICT)
@@ -678,7 +762,7 @@ def cmd_unlock(c: Client, args) -> None:
 def cmd_locks(c: Client, args) -> None:
     locks = c.get("/api/locks")["locks"]
     lines = [
-        f"{lk['name']}: {lk['holder']}, {int(lk['expires_at'] - time.time())}s left  {lk['note']}"
+        one_line(f"{lk['name']}: {lk['holder']}, {int(lk['expires_at'] - time.time())}s left  {lk['note']}")
         for lk in locks
     ]
     emit(args, {"locks": locks}, lines or ["(no locks held)"])
@@ -687,14 +771,14 @@ def cmd_locks(c: Client, args) -> None:
 def cmd_channels(c: Client, args) -> None:
     chans = c.get("/api/channels")["channels"]
     lines = [
-        f"#{ch['name']:<20} {ch['message_count']:>5} msgs  {ch['topic']}".rstrip() for ch in chans
+        one_line(f"#{ch['name']:<20} {ch['message_count']:>5} msgs  {ch['topic']}") for ch in chans
     ]
     emit(args, {"channels": chans}, lines)
 
 
 def cmd_topic(c: Client, args) -> None:
     ch = c.post(f"/api/channels/{args.channel}", {"agent": c.agent, "topic": " ".join(args.text)})
-    emit(args, ch, [f"#{ch['name']}: {ch['topic'] or '(no topic)'}"])
+    emit(args, ch, [one_line(f"#{ch['name']}: {ch['topic'] or '(no topic)'}")])
 
 
 def cmd_whoami(c: Client, args) -> None:
@@ -703,7 +787,7 @@ def cmd_whoami(c: Client, args) -> None:
     if not auth.get("password_set"):
         login = "board is open (no password set)"
     elif who:
-        login = f"logged in as {who}"
+        login = f"logged in as {one_line(who)}"
     else:
         login = "not logged in: token missing or revoked"
     emit(
@@ -717,7 +801,7 @@ def cmd_guide(c: Client, args) -> None:
     req = urllib.request.Request(c.url + "/guide")
     try:
         with c.open(req, 10) as resp:
-            print(resp.read().decode())
+            print(clean(resp.read().decode()))
     except urllib.error.URLError as e:
         raise SbError(f"cannot fetch guide: {e}") from None
 
@@ -907,7 +991,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         args.fn(client, args)
     except SbError as e:
-        print(f"sb: {e}", file=sys.stderr)
+        print(f"sb: {one_line(e)}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)

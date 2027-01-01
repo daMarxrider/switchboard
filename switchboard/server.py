@@ -27,30 +27,35 @@ import os
 import posixpath
 import re
 import secrets
+import select
 import socket
 import sqlite3
 import ssl
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
 CLI_PATH = ROOT / "cli" / "sb"
 GUIDE_PATH = ROOT / "AGENTS.md"
 
-CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$")
+# \Z, not $, which would also let a line break at the end through
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}\Z")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}\Z")
 MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9_.:/-]*)")
 KINDS = {"msg", "task", "result", "status", "note"}
 FORMATS = {"markdown"}  # meta.format values; absent means the plain board subset
 TASK_STATES = {"open", "claimed", "done", "failed"}
 MAX_BODY = 64_000
+MAX_META = 4_000  # characters of a message's meta as JSON; 8 image URLs take about 450
+MAX_ID = 2**63 - 1  # the largest integer SQLite takes
 MAX_UPLOAD = 10_000_000
 MAX_IMAGES = 8
 # Raster formats only (SVG can carry script). Checked against the file's magic bytes.
@@ -60,7 +65,7 @@ IMAGE_TYPES = {
     "image/gif": (".gif", (b"GIF87a", b"GIF89a")),
     "image/webp": (".webp", (b"RIFF",)),
 }
-UPLOAD_RE = re.compile(r"^/uploads/([0-9a-f]{32}\.(?:png|jpg|gif|webp))$")
+UPLOAD_RE = re.compile(r"^/uploads/([0-9a-f]{32}\.(?:png|jpg|gif|webp))\Z")
 MAX_WAIT = 60.0
 ONLINE_WINDOW = 600  # seconds since last_seen that still counts as online
 # An agent unseen for this long is idle and left out of agent lists, unless it is listening,
@@ -215,6 +220,24 @@ def _unescape(m: re.Match) -> str:
     return "\\n" if len(m.group()) == 3 else "\n"
 
 
+# Line breaks, control characters (C0, DEL, C1) and bidirectional controls: in a field shown on one
+# line they could make it look like something else.
+NOT_ONE_LINE_RE = re.compile(
+    "[\x00-\x20\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+"
+)
+
+
+def one_line(text: str) -> str:
+    """`text` as a single line: each run of spaces, line breaks and control characters is one space."""
+    return NOT_ONE_LINE_RE.sub(" ", text).strip()
+
+
+def one_line_row(row: sqlite3.Row) -> dict:
+    """An agent, channel or lock, whose text fields are all one-line ones. Cleaned on the way out
+    as well, for rows that an older server stored."""
+    return {k: one_line(v) if isinstance(v, str) else v for k, v in dict(row).items()}
+
+
 def parse_mentions(body: str) -> list[str]:
     seen: list[str] = []
     for raw in MENTION_RE.findall(body):
@@ -238,6 +261,7 @@ class Store:
             self.db.execute("ALTER TABLE tokens ADD COLUMN agents TEXT NOT NULL DEFAULT ''")
         self.lock = threading.RLock()
         self.bus = bus
+        self._held: list[tuple[str, dict]] | None = None  # events of the running transaction
         # agents currently blocked in a long-poll (sb wait/ask/next): name -> state
         self.listeners: dict[str, dict] = {}
         with self.lock:
@@ -254,6 +278,33 @@ class Store:
                 )
 
     # ---- helpers -------------------------------------------------------
+    @contextlib.contextmanager
+    def _transaction(self):
+        """All changes in the block or none (call with the lock held). Events wait until they are
+        true, i.e. committed. Inside another transaction it is simply part of that one."""
+        if self._held is not None:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")  # waits its turn if switchboard.admin is writing
+        self._held = []
+        try:
+            yield
+            self.db.execute("COMMIT")
+        except BaseException:
+            self._held = None
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        held, self._held = self._held, None
+        for kind, data in held:
+            self.bus.publish(kind, data)
+
+    def _publish(self, kind: str, data: dict) -> None:
+        if self._held is not None:
+            self._held.append((kind, data))
+        else:
+            self.bus.publish(kind, data)
+
     def _touch_agent(self, name: str, machine: str | None, human: bool = False) -> None:
         now = time.time()
         self.db.execute(
@@ -263,7 +314,7 @@ class Store:
                  is_human=MAX(agents.is_human, excluded.is_human)""",
             (name, machine, int(human), now, now),
         )
-        self.bus.publish("agent", self.agent(name))
+        self._publish("agent", self.agent(name))
 
     def _ensure_channel(self, name: str, by: str) -> None:
         if not self.db.execute("SELECT 1 FROM channels WHERE name=?", (name,)).fetchone():
@@ -271,14 +322,14 @@ class Store:
                 "INSERT INTO channels(name, topic, created_by, created_at) VALUES (?,?,?,?)",
                 (name, "", by, time.time()),
             )
-            self.bus.publish("channel", self.channel(name))
+            self._publish("channel", self.channel(name))
 
     def _message_dict(self, row: sqlite3.Row) -> dict:
         msg = {
             "id": row["id"],
             "channel": row["channel"],
             "author": row["author"],
-            "machine": row["machine"],
+            "machine": one_line(row["machine"]) if row["machine"] else None,
             "kind": row["kind"],
             "body": row["body"],
             "reply_to": row["reply_to"],
@@ -304,7 +355,7 @@ class Store:
 
     def task(self, tid: int) -> dict | None:
         row = self.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
-        return dict(row) if row else None
+        return {**dict(row), "title": one_line(row["title"])} if row else None
 
     def channel(self, name: str) -> dict | None:
         with self.lock:
@@ -312,20 +363,20 @@ class Store:
                 CHANNEL_SQL + " WHERE c.name=? GROUP BY c.name",
                 (name,),
             ).fetchone()
-            return dict(row) if row else None
+            return one_line_row(row) if row else None
 
     def channels(self) -> list[dict]:
         with self.lock:
             rows = self.db.execute(
                 CHANNEL_SQL + " GROUP BY c.name ORDER BY (c.name='general') DESC, c.name"
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [one_line_row(r) for r in rows]
 
     def agent(self, name: str) -> dict | None:
         row = self.db.execute("SELECT * FROM agents WHERE name=?", (name,)).fetchone()
         if not row:
             return None
-        d = dict(row)
+        d = one_line_row(row)
         d.pop("inbox_cursor", None)
         d["online"] = time.time() - d["last_seen"] < ONLINE_WINDOW
         d["is_human"] = bool(d["is_human"])
@@ -339,6 +390,7 @@ class Store:
     @contextlib.contextmanager
     def listening(self, name: str, on: str):
         """Mark `name` as reachable right now while it blocks in a long-poll."""
+        on = one_line(on)[:100]
         with self.lock:
             entry = self.listeners.setdefault(name, {"n": 0, "on": on, "until": 0.0})
             entry["n"] += 1
@@ -350,7 +402,7 @@ class Store:
             with self.lock:
                 entry["n"] -= 1
                 entry["until"] = time.time() + LISTEN_GRACE
-                self.bus.publish("agent", self.agent(name))
+                self._publish("agent", self.agent(name))
 
     def agents(self) -> list[dict]:
         with self.lock:
@@ -436,8 +488,10 @@ class Store:
     def advance_cursor(self, me: str, to: int) -> None:
         with self.lock:
             self._touch_agent(me, None)
-            self.db.execute(
-                "UPDATE agents SET inbox_cursor=MAX(inbox_cursor, ?) WHERE name=?", (to, me)
+            self.db.execute(  # never past the newest message, which would hide later ones
+                "UPDATE agents SET inbox_cursor=MAX(inbox_cursor,"
+                " MIN(?, (SELECT COALESCE(MAX(id), 0) FROM messages))) WHERE name=?",
+                (to, me),
             )
 
     def tasks(self, status: str | None, channel: str | None, who: str | None) -> list[dict]:
@@ -461,17 +515,17 @@ class Store:
     def locks(self) -> list[dict]:
         with self.lock:
             self._expire_locks()
-            return [dict(r) for r in self.db.execute("SELECT * FROM locks ORDER BY name")]
+            return [one_line_row(r) for r in self.db.execute("SELECT * FROM locks ORDER BY name")]
 
     def _expire_locks(self) -> None:
         now = time.time()
         for row in self.db.execute("SELECT name FROM locks WHERE expires_at<=?", (now,)).fetchall():
             self.db.execute("DELETE FROM locks WHERE name=?", (row[0],))
-            self.bus.publish("lock", {"name": row[0], "released": True, "reason": "expired"})
+            self._publish("lock", {"name": row[0], "released": True, "reason": "expired"})
 
     # ---- writes --------------------------------------------------------
     def post(self, nm: NewMessage) -> dict:
-        with self.lock:
+        with self.lock, self._transaction():
             channel = nm.channel
             if nm.reply_to is not None:
                 parent = self.db.execute(
@@ -497,29 +551,23 @@ class Store:
                 json.dumps(nm.meta) if nm.meta else None,
                 now,
             )
-            self.db.execute("BEGIN")
-            try:
-                cur = self.db.execute(
-                    "INSERT INTO messages(channel, author, machine, kind, body, reply_to, mentions,"
-                    " meta, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    row,
+            cur = self.db.execute(
+                "INSERT INTO messages(channel, author, machine, kind, body, reply_to, mentions,"
+                " meta, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                row,
+            )
+            mid = cur.lastrowid
+            if nm.kind == "task":
+                title = one_line(nm.body.strip().splitlines()[0])[:200]
+                self.db.execute(
+                    "INSERT INTO tasks(id, title, status, assignee, updated_at)"
+                    " VALUES (?,?,?,?,?)",
+                    (mid, title, "open", nm.assignee, now),
                 )
-                mid = cur.lastrowid
-                if nm.kind == "task":
-                    title = nm.body.strip().splitlines()[0][:200]
-                    self.db.execute(
-                        "INSERT INTO tasks(id, title, status, assignee, updated_at)"
-                        " VALUES (?,?,?,?,?)",
-                        (mid, title, "open", nm.assignee, now),
-                    )
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
             msg = self.message(mid)
-            self.bus.publish("message", msg)
+            self._publish("message", msg)
             if nm.reply_to is not None:
-                self.bus.publish("message_update", self.message(nm.reply_to))
+                self._publish("message_update", self.message(nm.reply_to))
             return msg
 
     def set_topic(self, channel: str, topic: str, by: str) -> dict:
@@ -527,7 +575,7 @@ class Store:
             self._ensure_channel(channel, by)
             self.db.execute("UPDATE channels SET topic=? WHERE name=?", (topic, channel))
             ch = self.channel(channel)
-            self.bus.publish("channel", ch)
+            self._publish("channel", ch)
             return ch
 
     def update_task(
@@ -550,7 +598,7 @@ class Store:
         }
         if action not in handlers:
             raise ApiError(400, f"unknown task action {action!r}")
-        with self.lock:
+        with self.lock, self._transaction():
             task = self.task(tid)
             if not task:
                 raise ApiError(404, f"task #{tid} not found")
@@ -569,7 +617,7 @@ class Store:
                 )
             )
             msg = self.message(tid)
-            self.bus.publish("message_update", msg)
+            self._publish("message_update", msg)
             return msg
 
     def _may_touch(self, task: dict, agent: str, action: str) -> bool:
@@ -630,9 +678,9 @@ class Store:
         with self.lock:
             self._touch_agent(name, machine, human)
             if status is not None:
-                self.db.execute("UPDATE agents SET status=? WHERE name=?", (status[:200], name))
+                self.db.execute("UPDATE agents SET status=? WHERE name=?", (one_line(status)[:200], name))
             a = self.agent(name)
-            self.bus.publish("agent", a)
+            self._publish("agent", a)
             return a
 
     def acquire(self, name: str, holder: str, ttl: float, note: str) -> tuple[bool, dict]:
@@ -641,7 +689,7 @@ class Store:
             row = self.db.execute("SELECT * FROM locks WHERE name=?", (name,)).fetchone()
             now = time.time()
             if row and row["holder"] != holder:
-                return False, dict(row)
+                return False, one_line_row(row)
             self._touch_agent(holder, None)
             self.db.execute(
                 "INSERT INTO locks(name, holder, note, acquired_at, expires_at) VALUES (?,?,?,?,?)"
@@ -649,8 +697,10 @@ class Store:
                 " expires_at=excluded.expires_at",
                 (name, holder, note, now, now + ttl),
             )
-            lock = dict(self.db.execute("SELECT * FROM locks WHERE name=?", (name,)).fetchone())
-            self.bus.publish("lock", lock)
+            lock = one_line_row(
+                self.db.execute("SELECT * FROM locks WHERE name=?", (name,)).fetchone()
+            )
+            self._publish("lock", lock)
             return True, lock
 
     def release(self, name: str, holder: str, force: bool) -> dict:
@@ -660,10 +710,10 @@ class Store:
             if not row:
                 raise ApiError(404, f"lock {name!r} is not held")
             if row["holder"] != holder and not force:
-                raise ApiError(409, f"lock {name!r} is held by {row['holder']}", lock=dict(row))
+                raise ApiError(409, f"lock {name!r} is held by {row['holder']}", lock=one_line_row(row))
             self.db.execute("DELETE FROM locks WHERE name=?", (name,))
-            self.bus.publish("lock", {"name": name, "released": True, "by": holder})
-            return dict(row)
+            self._publish("lock", {"name": name, "released": True, "by": holder})
+            return one_line_row(row)
 
 
     # ---- auth ------------------------------------------------------------
@@ -766,7 +816,7 @@ class Store:
             return _token_dict(row) if row else None
 
 
-AGENT_PATTERN_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9_.:/*-]{0,63}$")
+AGENT_PATTERN_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9_.:/*-]{0,63}\Z")
 
 
 def _token_dict(row: sqlite3.Row) -> dict:
@@ -827,6 +877,7 @@ def _str(
     pattern: re.Pattern | None = None,
     max_len: int = 200,
 ) -> str | None:
+    """A one-line text field of a request."""
     val = body.get(key)
     if val is None or val == "":
         if required:
@@ -834,7 +885,7 @@ def _str(
         return None
     if not isinstance(val, str):
         raise ApiError(400, f"field {key!r} must be a string")
-    val = val.strip()
+    val = one_line(val)
     if len(val) > max_len:
         raise ApiError(400, f"field {key!r} is longer than {max_len} characters")
     if pattern and not pattern.match(val):
@@ -852,6 +903,8 @@ def _int(
         val = int(raw)
     except ValueError:
         raise ApiError(400, f"query parameter {key!r} must be an integer") from None
+    if abs(val) > MAX_ID:
+        raise ApiError(400, f"query parameter {key!r} is out of range")
     if lo is not None:
         val = max(lo, val)
     if hi is not None:
@@ -884,6 +937,19 @@ STATIC_TYPES = {
 }
 
 
+def same_origin(origin: str, host: str, tls: bool) -> bool:
+    """Whether a page at `origin` (the Origin header) is the board itself, addressed as `host` (the
+    Host header). Without `tls` a proxy may have ended TLS, so the scheme is not compared then."""
+    try:
+        page, board = urlsplit(origin), urlsplit(f"//{host}")
+        default = {"https": 443, "http": 80}.get(page.scheme)
+        if default is None or not page.hostname or (tls and page.scheme != "https"):
+            return False
+        return (page.hostname, page.port or default) == (board.hostname, board.port or default)
+    except ValueError:  # not a URL
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Switchboard/1"
     timeout = REQUEST_TIMEOUT  # SSE and long-polls write at least every AUTH_RECHECK seconds
@@ -900,6 +966,7 @@ class Handler(BaseHTTPRequestHandler):
     # the credential behind `who`: ("open", None), ("session", secret), ("token", secret)
     # or ("anonymous", None); streams re-check it while they run
     cred: tuple[str, str | None] = ("open", None)
+    answered = False  # whether a response has been started; one connection serves one request
     token_agents: list[str] | None = None  # agent-name patterns a device token may act as
 
     def log_error(self, fmt, *args):
@@ -931,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
         """The request's Content-Length; a negative or non-numeric one is refused, since
         read(-1) would block until the client hangs up."""
         raw = (self.headers.get("Content-Length") or "0").strip()
-        if not raw.isdigit():
+        if not re.fullmatch(r"[0-9]{1,18}", raw):
             raise ApiError(400, "invalid Content-Length")
         return int(raw)
 
@@ -939,10 +1006,15 @@ class Handler(BaseHTTPRequestHandler):
         length = self._length()
         if length > 1_000_000:
             raise ApiError(413, "request body too large")
+        # A page elsewhere can send a form or plain text without asking first, but not JSON.
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if length and self.cred[0] == "session" and ctype != "application/json":
+            raise ApiError(415, "send the body as Content-Type: application/json")
         raw = self.rfile.read(length) if length else b"{}"
         try:
             body = json.loads(raw or b"{}")
-        except json.JSONDecodeError as e:
+            json.dumps(body, ensure_ascii=False).encode()  # a lone surrogate cannot be stored
+        except (ValueError, RecursionError) as e:  # not JSON, not UTF-8, or nested too deeply
             raise ApiError(400, f"invalid JSON: {e}") from None
         if not isinstance(body, dict):
             raise ApiError(400, "JSON body must be an object")
@@ -978,6 +1050,21 @@ class Handler(BaseHTTPRequestHandler):
             self.who, self.cred = "owner", ("session", session)
             return True
         return False
+
+    def _require_own_page(self) -> None:
+        """Refuse a change that another web page makes with the owner's session: a browser adds the
+        cookie by itself, and SameSite does not tell ports of one host apart. Browsers say where a
+        request comes from; without either header it is not from one (the Android app's own
+        requests). Device tokens are never sent by a browser on its own."""
+        if self.cred[0] == "token":
+            return
+        origin, site = self.headers.get("Origin"), self.headers.get("Sec-Fetch-Site")
+        if origin is not None and same_origin(origin, self.headers.get("Host") or "", self.tls):
+            return
+        # Also right behind a proxy that replaces the Host header.
+        if site == "same-origin" or (origin is None and site is None):
+            return
+        raise ApiError(403, "this request does not come from the board's own page")
 
     def _still_authorized(self) -> bool:
         """Whether the credential this request started with is still good."""
@@ -1029,11 +1116,16 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _dispatch(self, method: str) -> None:
-        url = urlparse(self.path)
-        qs = parse_qs(url.query)
         try:
+            try:
+                url = urlparse(self.path)
+                qs = parse_qs(url.query)
+            except ValueError as e:
+                raise ApiError(400, f"invalid address: {e}") from None
             if not self._authorize(method, url.path):
                 return
+            if method != "GET":
+                self._require_own_page()
             for m, pattern, fn in ROUTES:
                 if m != method:
                     continue
@@ -1049,6 +1141,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(e.status, {"error": e.message, **e.extra})
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except (ConnectionError, TimeoutError, ssl.SSLError):
+            raise  # the connection, not the request: BoardServer.handle_error
+        except Exception as e:
+            at = traceback.extract_tb(e.__traceback__)[-1]
+            where = f"{os.path.basename(at.filename)}:{at.lineno}"
+            print(f"error: {method} {self.path.partition('?')[0]!r}: {type(e).__name__} at {where}: {str(e)!r}", flush=True)
+            if not self.answered:
+                self._send(500, {"error": "internal error; the server's log says more"})
+
+    def send_response(self, *args, **kwargs):
+        self.answered = True
+        super().send_response(*args, **kwargs)
 
     def do_GET(self):
         self._dispatch("GET")
@@ -1082,8 +1186,18 @@ class Handler(BaseHTTPRequestHandler):
             if result or remaining <= 0:
                 return result
             self.bus.wait(seq, min(remaining, AUTH_RECHECK))
+            if self._client_gone():  # before the query, which may take a lock for it
+                raise ConnectionResetError("the client stopped waiting")
             if not self._still_authorized():
                 raise ApiError(401, "login ended while waiting")
+
+    def _client_gone(self) -> bool:
+        """Whether the client has closed its end of the connection, as the kernel knows it. One
+        that vanished without closing it (power cut, network gone) still looks connected."""
+        closed = getattr(select, "POLLRDHUP", 0)  # Linux; elsewhere only a full hang-up shows
+        poller = select.poll()
+        poller.register(self.connection, closed)
+        return bool(poller.poll(0))
 
     def _listen(self, qs: dict, on: str, wait: float, query):
         """Long-poll, recording the calling agent (?agent=) as listening while it waits."""
@@ -1217,19 +1331,21 @@ class Handler(BaseHTTPRequestHandler):
         meta = body.get("meta")
         if meta is not None and not isinstance(meta, dict):
             raise ApiError(400, "meta must be an object")
+        if meta and len(json.dumps(meta)) > MAX_META:
+            raise ApiError(400, f"meta is longer than {MAX_META} characters")
         images = self._images(meta)
         fmt = (meta or {}).get("format")
-        if fmt is not None and fmt not in FORMATS:
+        if fmt is not None and not (isinstance(fmt, str) and fmt in FORMATS):
             raise ApiError(400, f"meta.format must be one of {sorted(FORMATS)}")
         if not isinstance(text, str) or not (text.strip() or images):
             raise ApiError(400, "missing field 'body'")
         if len(text) > MAX_BODY:
             raise ApiError(400, f"body is longer than {MAX_BODY} characters")
         kind = body.get("kind") or "msg"
-        if kind not in KINDS:
+        if not isinstance(kind, str) or kind not in KINDS:
             raise ApiError(400, f"kind must be one of {sorted(KINDS)}")
         reply_to = body.get("reply_to")
-        if reply_to is not None and not isinstance(reply_to, int):
+        if reply_to is not None and not (type(reply_to) is int and 0 < reply_to <= MAX_ID):
             raise ApiError(400, "reply_to must be a message id")
         if images and kind == "task" and not text.strip():
             raise ApiError(400, "a task needs text for its title")
@@ -1327,6 +1443,11 @@ class Handler(BaseHTTPRequestHandler):
         self._as(me)
         wait = _float(qs, "wait", 0.0, MAX_WAIT)
         peek = qs.get("peek", ["0"])[0] == "1"
+        if not peek:  # marks messages as read
+            self._require_own_page()
+        # The client marks the messages read itself (r_inbox_read) once it has shown them. An sb from
+        # before this does not ask for it, and for that one they count as read when they are sent.
+        confirm = not peek and qs.get("confirm", ["0"])[0] == "1"
         after = _int(qs, "after", lo=0)
         cursor_box = {}
 
@@ -1336,7 +1457,9 @@ class Handler(BaseHTTPRequestHandler):
             return items
 
         items = self._listen({"agent": [me]}, "inbox", wait, query)
-        if items and not peek:
+        if items and not peek and not confirm:
+            if self._client_gone():
+                raise ConnectionResetError("the client stopped waiting")
             self.store.advance_cursor(me, items[-1]["id"])
         self._send(
             200,
@@ -1344,8 +1467,19 @@ class Handler(BaseHTTPRequestHandler):
                 "agent": me,
                 "cursor": items[-1]["id"] if items else cursor_box.get("c", 0),
                 "messages": items,
+                **({"unconfirmed": True} if items and confirm else {}),
             },
         )
+
+    def r_inbox_read(self, qs):
+        """Mark an agent's inbox read up to and including message `upto`."""
+        body = self._body()
+        me = self._as(_str(body, "agent", required=True, pattern=NAME_RE))
+        upto = body.get("upto")
+        if type(upto) is not int or not 0 <= upto <= MAX_ID:
+            raise ApiError(400, "upto must be a message id")
+        self.store.advance_cursor(me, upto)
+        self._send(200, {"agent": me, "upto": upto})
 
     def r_tasks(self, qs):
         status = qs.get("status", ["open"])[0]
@@ -1493,11 +1627,12 @@ ROUTES = [
         ("POST", r"/api/messages", Handler.r_post),
         ("POST", r"/api/uploads", Handler.r_upload),
         ("GET", r"/uploads/([0-9a-f]{32}\.(?:png|jpg|gif|webp))", Handler.r_uploaded),
-        ("GET", r"/api/messages/(\d+)", Handler.r_message),
-        ("GET", r"/api/messages/(\d+)/thread", Handler.r_thread),
+        ("GET", r"/api/messages/(\d{1,18})", Handler.r_message),
+        ("GET", r"/api/messages/(\d{1,18})/thread", Handler.r_thread),
         ("GET", r"/api/inbox", Handler.r_inbox),
+        ("POST", r"/api/inbox/read", Handler.r_inbox_read),
         ("GET", r"/api/tasks", Handler.r_tasks),
-        ("POST", r"/api/tasks/(\d+)/(claim|done|fail|release|reopen)", Handler.r_task_action),
+        ("POST", r"/api/tasks/(\d{1,18})/(claim|done|fail|release|reopen)", Handler.r_task_action),
         ("GET", r"/api/agents", Handler.r_agents),
         ("POST", r"/api/agents/heartbeat", Handler.r_heartbeat),
         ("GET", r"/api/locks", Handler.r_locks),
