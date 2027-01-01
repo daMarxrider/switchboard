@@ -295,6 +295,27 @@ def poll(fetch, timeout: float):
             time.sleep(0.5)
 
 
+# ---- inbox ----------------------------------------------------------------------
+
+
+def get_inbox(c: Client, **params) -> tuple[dict, int]:
+    """The unread inbox, and the id to give to mark_read() once it has been printed (0: nothing to
+    do, also with a server from before this, which has marked it read already)."""
+    data = c.get("/api/inbox", agent=c.agent, confirm="1", **params)
+    return data, data["cursor"] if data.pop("unconfirmed", False) else 0
+
+
+def mark_read(c: Client, upto: int) -> None:
+    """Only now are the messages read: had sb been stopped earlier, they would still be there."""
+    if not upto:
+        return
+    sys.stdout.flush()
+    try:
+        c.post("/api/inbox/read", {"agent": c.agent, "upto": upto})
+    except SbError as e:
+        print(f"sb: these messages will show up again, could not mark them read: {e}", file=sys.stderr)
+
+
 # ---- commands -------------------------------------------------------------------
 
 
@@ -394,7 +415,8 @@ def cmd_catchup(c: Client, args) -> None:
     """Everything a session needs at its start, in one call."""
     key = f"{c.agent} {c.url}"
     since = load_seen().get(key)
-    inbox = c.get("/api/inbox", agent=c.agent, peek=args.peek and "1")["messages"]
+    inbox, unconfirmed = get_inbox(c, peek=args.peek and "1")
+    inbox = inbox["messages"]
     open_tasks = [
         t for t in c.get("/api/tasks", status="open")["tasks"]
         if t["task"]["assignee"] in (None, c.agent)
@@ -434,13 +456,14 @@ def cmd_catchup(c: Client, args) -> None:
         return f"{a['name']} ({state})" + (f" — {a['status']}" if a["status"] else "")
 
     section("online now", online, fmt_agent)
-    if not args.peek:
-        save_seen(key, latest)
     data = {
         "inbox": inbox, "claimed": mine, "open_tasks": open_tasks, "new": new,
         "older_skipped": older, "locks": locks, "online": online,
     }
     emit(args, data, out)
+    if not args.peek:
+        mark_read(c, unconfirmed)
+        save_seen(key, latest)
 
 
 def cmd_search(c: Client, args) -> None:
@@ -449,13 +472,15 @@ def cmd_search(c: Client, args) -> None:
 
 
 def cmd_inbox(c: Client, args) -> None:
-    data = c.get("/api/inbox", agent=c.agent, peek=args.peek and "1")
+    data, unconfirmed = get_inbox(c, peek=args.peek and "1")
     msgs = data["messages"]
     emit(args, data, [fmt_msg(m) for m in msgs] or [f"(inbox empty for {c.agent})"])
+    mark_read(c, unconfirmed)
 
 
 def cmd_wait(c: Client, args) -> None:
     """Block until something new arrives: inbox by default, or a channel / thread."""
+    unconfirmed = 0
     if args.thread:
         after = args.since or _latest_reply(c, args.thread)
 
@@ -486,13 +511,16 @@ def cmd_wait(c: Client, args) -> None:
     else:
 
         def fetch(w):
-            return c.get("/api/inbox", agent=c.agent, wait=w, timeout=w + 15)["messages"]
+            nonlocal unconfirmed
+            data, unconfirmed = get_inbox(c, wait=w, timeout=w + 15)
+            return data["messages"]
 
     msgs = poll(fetch, args.timeout)
     if not msgs:
         emit(args, {"messages": []}, [f"(nothing new after {args.timeout:g}s)"])
         sys.exit(EXIT_TIMEOUT)
     emit(args, {"messages": msgs}, [fmt_msg(m) for m in msgs])
+    mark_read(c, unconfirmed)
 
 
 def _latest_id(c: Client, channel: str) -> int:

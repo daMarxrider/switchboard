@@ -162,6 +162,129 @@ class InboxTest(ServerCase):
         self.assertIn("nothing new", out)
 
 
+class StoppedClientTest(ServerCase):
+    """Nothing is given to a client that is no longer there to take it."""
+
+    def start_cli(self, agent, *argv):
+        env = {**os.environ, "HOME": self.tmp.name, "SB_URL": self.url}
+        proc = subprocess.Popen([sys.executable, str(ROOT / "cli" / "sb"), "--as", agent, *argv], env=env,
+                                cwd=self.tmp.name, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.wait_until(lambda: self.listening(agent))
+        return proc
+
+    def listening(self, agent):
+        return any(a["name"] == agent and a["listening"] for a in self.api("GET", "/api/agents")[1]["agents"])
+
+    def wait_until(self, check):
+        deadline = time.monotonic() + 10
+        while not check():
+            self.assertLess(time.monotonic(), deadline, "gave up waiting")
+            time.sleep(0.05)
+
+    def stop_raw(self, method, path, body=b""):
+        """A long-poll as an older sb makes it, whose client is gone once it waits."""
+        import socket
+        sock = socket.create_connection(self.httpd.server_address)
+        sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        self.wait_until(lambda: self.listening("me:a"))
+        sock.close()
+
+    def inbox(self, agent="me:a"):
+        return [m["body"] for m in self.api("GET", f"/api/inbox?agent={agent}&peek=1")[1]["messages"]]
+
+    def test_a_stopped_wait_leaves_the_message_in_the_inbox(self):
+        proc = self.start_cli("me:a", "wait", "--timeout", "30")
+        proc.kill()
+        proc.wait()
+        self.say("x:b", "@me:a important")
+        time.sleep(0.5)
+        self.assertEqual(self.inbox(), ["@me:a important"])
+
+    def test_a_stopped_wait_of_an_older_sb_leaves_the_message_in_the_inbox(self):
+        self.stop_raw("GET", "/api/inbox?agent=me:a&wait=20")
+        self.say("x:b", "@me:a important")
+        time.sleep(0.5)
+        self.assertEqual(self.inbox(), ["@me:a important"])
+
+    def test_a_new_wait_gets_the_message_next_to_a_stopped_one(self):
+        for i in range(5):
+            self.start_cli("me:a", "wait", "--timeout", "30").kill()
+            proc = self.start_cli("me:a", "wait", "--timeout", "5")
+            time.sleep(0.3)
+            self.say("x:b", f"@me:a number {i}")
+            self.assertIn(f"number {i}", proc.communicate(timeout=10)[0])
+            self.assertEqual(self.inbox(), [])
+
+    def test_a_stopped_lock_wait_does_not_take_the_lock(self):
+        self.api("POST", "/api/locks/gpu", {"agent": "x:b"})
+        proc = self.start_cli("me:a", "lock", "gpu", "--wait", "30")
+        proc.kill()
+        proc.wait()
+        self.api("DELETE", "/api/locks/gpu?agent=x:b")
+        time.sleep(0.5)
+        self.assertEqual(self.api("GET", "/api/locks")[1]["locks"], [])
+
+    def test_a_stopped_wait_soon_no_longer_counts_as_listening(self):
+        with unittest.mock.patch.object(server, "AUTH_RECHECK", 0.2), \
+                unittest.mock.patch.object(server, "LISTEN_GRACE", 0):
+            self.stop_raw("GET", "/api/inbox?agent=me:a&wait=20")
+            self.wait_until(lambda: not self.listening("me:a"))
+
+    def test_catchup_that_fails_halfway_leaves_the_inbox_unread(self):
+        self.say("x:b", "@me:a important")
+        get = sb.Client.get
+
+        def failing(client, path, *args, **kw):
+            if path == "/api/locks":
+                raise sb.SbError("connection lost")
+            return get(client, path, *args, **kw)
+
+        with unittest.mock.patch.object(sb, "SEEN_FILE", Path(self.tmp.name) / "seen.json"):
+            with unittest.mock.patch.object(sb.Client, "get", failing):
+                self.assertEqual(self.cli("me:a", "catchup")[0], 1)
+            self.assertEqual(self.inbox(), ["@me:a important"])
+            self.assertIn("important", self.cli("me:a", "catchup")[1])
+            self.assertEqual(self.inbox(), [])
+
+    def test_messages_that_could_not_be_printed_stay_unread(self):
+        self.say("x:b", "@me:a important")
+        with unittest.mock.patch.object(sb, "emit", side_effect=BrokenPipeError), self.assertRaises(BrokenPipeError):
+            sb.main(["--url", self.url, "--as", "me:a", "inbox"])
+        self.assertEqual(self.inbox(), ["@me:a important"])
+
+    def test_sb_works_with_a_server_that_does_not_know_about_confirming(self):
+        self.say("x:b", "@me:a hello")
+        get = sb.Client.get
+
+        def old_server(client, path, *args, confirm=None, **kw):
+            return get(client, path, *args, **kw)
+
+        with unittest.mock.patch.object(sb.Client, "get", old_server), \
+                unittest.mock.patch.object(sb.Client, "post", side_effect=AssertionError("unknown to an old server")):
+            self.assertIn("hello", self.cli("me:a", "inbox")[1])
+            self.assertEqual(self.cli("me:a", "wait", "--timeout", "0")[0], 2)
+
+    def test_an_older_sb_still_marks_its_inbox_read(self):
+        self.say("x:b", "@me:a hello")
+        self.assertEqual(len(self.api("GET", "/api/inbox?agent=me:a")[1]["messages"]), 1)
+        self.assertEqual(self.inbox(), [])
+
+    def test_marking_read_checks_what_it_is_told(self):
+        mid = self.say("x:b", "@me:a one")["id"]
+        for upto in (None, "1", -1, True, 1.5):
+            self.assertEqual(self.api("POST", "/api/inbox/read", {"agent": "me:a", "upto": upto})[0], 400, upto)
+        self.assertEqual(self.api("POST", "/api/inbox/read", {"agent": "me:a", "upto": mid + 1000})[0], 200)
+        self.say("x:b", "@me:a two")  # not swallowed by a position beyond the end
+        self.assertEqual(self.inbox(), ["@me:a two"])
+
+    def test_json_output_of_the_inbox_is_the_message_list(self):
+        self.say("x:b", "@me:a hello")
+        self.assertEqual(sorted(json.loads(self.cli("me:a", "--json", "inbox")[1])), ["agent", "cursor", "messages"])
+
+
 class TaskTest(ServerCase):
     def test_claim_is_exclusive(self):
         task = self.say("boss", "build it", kind="task")
@@ -814,6 +937,7 @@ class AuthTest(ServerCase):
         self.setup_password()
         checks = [
             ("DELETE", "/api/locks/gpu?agent=X:a", None),
+            ("POST", "/api/inbox/read", {"agent": "X:a", "upto": 1}),
             ("POST", "/api/tasks/1/claim", {"agent": "X:a"}),
             ("POST", "/api/channels/general", {"agent": "X:a", "topic": "pwned"}),
             ("GET", "/api/messages?after=0&wait=1&agent=X:a", None),

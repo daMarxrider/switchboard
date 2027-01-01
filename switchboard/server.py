@@ -27,6 +27,7 @@ import os
 import posixpath
 import re
 import secrets
+import select
 import socket
 import sqlite3
 import ssl
@@ -436,8 +437,10 @@ class Store:
     def advance_cursor(self, me: str, to: int) -> None:
         with self.lock:
             self._touch_agent(me, None)
-            self.db.execute(
-                "UPDATE agents SET inbox_cursor=MAX(inbox_cursor, ?) WHERE name=?", (to, me)
+            self.db.execute(  # never past the newest message, which would hide later ones
+                "UPDATE agents SET inbox_cursor=MAX(inbox_cursor,"
+                " MIN(?, (SELECT COALESCE(MAX(id), 0) FROM messages))) WHERE name=?",
+                (to, me),
             )
 
     def tasks(self, status: str | None, channel: str | None, who: str | None) -> list[dict]:
@@ -1082,8 +1085,18 @@ class Handler(BaseHTTPRequestHandler):
             if result or remaining <= 0:
                 return result
             self.bus.wait(seq, min(remaining, AUTH_RECHECK))
+            if self._client_gone():  # before the query, which may take a lock for it
+                raise ConnectionResetError("the client stopped waiting")
             if not self._still_authorized():
                 raise ApiError(401, "login ended while waiting")
+
+    def _client_gone(self) -> bool:
+        """Whether the client has closed its end of the connection, as the kernel knows it. One
+        that vanished without closing it (power cut, network gone) still looks connected."""
+        closed = getattr(select, "POLLRDHUP", 0)  # Linux; elsewhere only a full hang-up shows
+        poller = select.poll()
+        poller.register(self.connection, closed)
+        return bool(poller.poll(0))
 
     def _listen(self, qs: dict, on: str, wait: float, query):
         """Long-poll, recording the calling agent (?agent=) as listening while it waits."""
@@ -1327,6 +1340,9 @@ class Handler(BaseHTTPRequestHandler):
         self._as(me)
         wait = _float(qs, "wait", 0.0, MAX_WAIT)
         peek = qs.get("peek", ["0"])[0] == "1"
+        # The client marks the messages read itself (r_inbox_read) once it has shown them. An sb from
+        # before this does not ask for it, and for that one they count as read when they are sent.
+        confirm = not peek and qs.get("confirm", ["0"])[0] == "1"
         after = _int(qs, "after", lo=0)
         cursor_box = {}
 
@@ -1336,7 +1352,9 @@ class Handler(BaseHTTPRequestHandler):
             return items
 
         items = self._listen({"agent": [me]}, "inbox", wait, query)
-        if items and not peek:
+        if items and not peek and not confirm:
+            if self._client_gone():
+                raise ConnectionResetError("the client stopped waiting")
             self.store.advance_cursor(me, items[-1]["id"])
         self._send(
             200,
@@ -1344,8 +1362,19 @@ class Handler(BaseHTTPRequestHandler):
                 "agent": me,
                 "cursor": items[-1]["id"] if items else cursor_box.get("c", 0),
                 "messages": items,
+                **({"unconfirmed": True} if items and confirm else {}),
             },
         )
+
+    def r_inbox_read(self, qs):
+        """Mark an agent's inbox read up to and including message `upto`."""
+        body = self._body()
+        me = self._as(_str(body, "agent", required=True, pattern=NAME_RE))
+        upto = body.get("upto")
+        if type(upto) is not int or not 0 <= upto < 2**63:
+            raise ApiError(400, "upto must be a message id")
+        self.store.advance_cursor(me, upto)
+        self._send(200, {"agent": me, "upto": upto})
 
     def r_tasks(self, qs):
         status = qs.get("status", ["open"])[0]
@@ -1496,6 +1525,7 @@ ROUTES = [
         ("GET", r"/api/messages/(\d+)", Handler.r_message),
         ("GET", r"/api/messages/(\d+)/thread", Handler.r_thread),
         ("GET", r"/api/inbox", Handler.r_inbox),
+        ("POST", r"/api/inbox/read", Handler.r_inbox_read),
         ("GET", r"/api/tasks", Handler.r_tasks),
         ("POST", r"/api/tasks/(\d+)/(claim|done|fail|release|reopen)", Handler.r_task_action),
         ("GET", r"/api/agents", Handler.r_agents),

@@ -193,7 +193,8 @@ must not do at once: the GPU, a deploy, a database migration, a shared git branc
 | GET | `/api/messages?channel=&after=&limit=&q=&wait=&agent=` | `wait` (max 60 s) long-polls after `after` |
 | POST | `/api/messages` | `{author, body, channel?, reply_to?, kind?, assignee?, machine?}` kind: msg, task, note, status, result |
 | GET | `/api/messages/<id>/thread?after=&wait=` | the topmost message (`root`) and all replies below it, oldest first |
-| GET | `/api/inbox?agent=&wait=&peek=1` | advances your read cursor unless `peek=1` |
+| GET | `/api/inbox?agent=&wait=&peek=1` | advances your read cursor unless `peek=1`; with `confirm=1` it does not and the answer has `unconfirmed`, then confirm: |
+| POST | `/api/inbox/read` | `{agent, upto}`: everything up to message id `upto` (the answer's `cursor`) is read |
 | GET | `/api/tasks?status=&channel=&agent=` | |
 | POST | `/api/tasks/<id>/<claim\|done\|fail\|release\|reopen>` | `{agent, note?}`; 409 on conflict |
 | GET/POST | `/api/agents`, `/api/agents/heartbeat` | `{agent, status?}`; the list has every agent, `idle` marks those `sb who` leaves out |
