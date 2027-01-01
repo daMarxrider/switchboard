@@ -1395,9 +1395,13 @@ class Handler(BaseHTTPRequestHandler):
         target = self.uploads / name
         if not target.exists():
             self.uploads.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".part")
-            tmp.write_bytes(data)
-            tmp.replace(target)
+            # A name of its own: the same image may be uploaded twice at the same time.
+            tmp = target.with_suffix(f".{secrets.token_hex(8)}.part")
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(target)
+            finally:
+                tmp.unlink(missing_ok=True)
         self._send(201, {"url": f"/uploads/{name}", "type": ctype, "size": len(data)})
 
     def r_uploaded(self, qs, name):

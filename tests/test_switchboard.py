@@ -376,6 +376,26 @@ class ImageTest(ServerCase):
         status, _ = self.upload(b"<svg/>", "image/svg+xml")
         self.assertEqual(status, 415)
 
+    def test_the_same_image_can_be_uploaded_twice_at_the_same_time(self):
+        both_written = threading.Barrier(2)
+        write = Path.write_bytes
+
+        def write_then_wait(path, data):
+            write(path, data)
+            both_written.wait(5)
+
+        results = []
+        with unittest.mock.patch.object(Path, "write_bytes", write_then_wait):
+            uploads = [threading.Thread(target=lambda: results.append(self.upload(PNG))) for _ in range(2)]
+            for t in uploads:
+                t.start()
+            for t in uploads:
+                t.join()
+        self.assertEqual([status for status, _ in results], [201, 201])
+        self.assertEqual(results[0], results[1])
+        stored = [p.name for p in self.httpd.RequestHandlerClass.uploads.iterdir()]
+        self.assertEqual(stored, [Path(results[0][1]["url"]).name])
+
     def test_message_can_carry_only_images(self):
         _, up = self.upload(PNG)
         msg = self.say("a", "", meta={"images": [up["url"]]})
