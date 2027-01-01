@@ -1,7 +1,7 @@
 // Agents, tasks (open / claimed / done) and locks.
 
 import { state, taskAction, releaseLock } from "./store.js";
-import { $, h, icon, duration, now, richText, firstLine, reducedMotion } from "./util.js";
+import { $, h, icon, duration, now, messageContent, firstLine, reducedMotion } from "./util.js";
 import { inkOf, setRoster } from "./lines.js";
 
 const DONE_SHOWN = 6;
@@ -254,7 +254,7 @@ function taskDetail(key, task) {
   return h(
     "div",
     { class: "strip-detail", onclick: (e) => e.stopPropagation() },
-    h("div", { class: "body" }, richText(task.body, ctx)),
+    h("div", { class: "body" }, messageContent(task, ctx)),
     t.result ? h("p", { class: "result" }, t.result) : null,
     forms.has(key) ? noteForm(key, task, forms.get(key)) : taskActions(key, task),
     errors.has(key) ? h("p", { class: "strip-error", role: "alert" }, errors.get(key)) : null,

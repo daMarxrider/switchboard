@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -135,7 +136,7 @@ class MessagesTest(ServerCase):
         self.assertEqual(post({"junk": "x" * server.MAX_META}), 400)
         self.assertEqual(post({"junk": {str(i): [i] for i in range(server.MAX_META // 4)}}), 400)
         self.assertEqual(post({"format": "markdown", "from": "a script"}), 201)
-        uploads = self.httpd.RequestHandlerClass.uploads
+        uploads = self.httpd.RequestHandlerClass.uploads.folder
         uploads.mkdir()
         images = [f"/uploads/{i:032x}.webp" for i in range(server.MAX_IMAGES)]
         for url in images:
@@ -331,6 +332,60 @@ class TaskTest(ServerCase):
         code, _ = self.cli("w2", "next")
         self.assertEqual(code, 2)
 
+    def next_waiting(self, agent, *argv, during=()):
+        """`sb next --wait` with functions called 0.5 s apart while it waits; returns its exit code,
+        output, how long it took and how often it asked for the tasks."""
+        asked = []
+        get = sb.Client.get
+
+        def counting(client, path, *args, **kw):
+            asked.append(path)
+            return get(client, path, *args, **kw)
+
+        for i, fn in enumerate(during):
+            threading.Timer(0.5 * (i + 1), fn).start()
+        start = time.monotonic()
+        with unittest.mock.patch.object(sb.Client, "get", counting):
+            code, out = self.cli(agent, "next", *argv)
+        return code, out, time.monotonic() - start, asked.count("/api/tasks")
+
+    def test_cli_next_waits_quietly_with_an_unread_message(self):
+        self.say("boss", "@w1 read me some time")
+        code, _, took, asked = self.next_waiting("w1", "--wait", "3")
+        self.assertEqual(code, 2)
+        self.assertGreater(took, 2.5)
+        self.assertLessEqual(asked, 2)
+        self.assertEqual(len(self.api("GET", "/api/inbox?agent=w1")[1]["messages"]), 1)
+
+    def test_cli_next_takes_a_task_for_anyone_as_soon_as_it_is_there(self):
+        code, out, took, _ = self.next_waiting(
+            "w1", "--wait", "8", during=[lambda: self.say("boss", "for anyone", kind="task")]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("for anyone", out)
+        self.assertLess(took, 4)
+
+    def test_cli_next_goes_on_waiting_after_messages_and_tasks_that_are_not_for_it(self):
+        code, out, took, _ = self.next_waiting("w1", "-c", "dev", "--wait", "10", during=[
+            lambda: self.say("boss", "hello", channel="dev"),
+            lambda: self.say("boss", "for w2", channel="dev", kind="task", assignee="w2"),
+            lambda: self.say("boss", "elsewhere", kind="task"),
+            lambda: self.say("boss", "the one", channel="dev", kind="task"),
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("the one", out)
+        self.assertLess(took, 6)
+
+    def test_cli_next_takes_a_task_that_is_released_while_it_waits(self):
+        task = self.say("boss", "started before", kind="task")["id"]
+        self.api("POST", f"/api/tasks/{task}/claim", {"agent": "w2"})
+        code, out, took, _ = self.next_waiting("w1", "--wait", "8", during=[
+            lambda: self.api("POST", f"/api/tasks/{task}/release", {"agent": "w2"})
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("started before", out)
+        self.assertLess(took, 4)
+
     def test_cli_next_prints_the_claimed_task_title(self):
         self.say("boss", "ship the thing\nsteps here", kind="task")
         _, out = self.cli("w1", "next")
@@ -375,6 +430,93 @@ class ImageTest(ServerCase):
         self.assertEqual(status, 415)
         status, _ = self.upload(b"<svg/>", "image/svg+xml")
         self.assertEqual(status, 415)
+
+    def test_the_same_image_can_be_uploaded_twice_at_the_same_time(self):
+        both_written = threading.Barrier(2)
+        write = Path.write_bytes
+
+        def write_then_wait(path, data):
+            write(path, data)
+            both_written.wait(5)
+
+        results = []
+        with unittest.mock.patch.object(Path, "write_bytes", write_then_wait):
+            uploads = [threading.Thread(target=lambda: results.append(self.upload(PNG))) for _ in range(2)]
+            for t in uploads:
+                t.start()
+            for t in uploads:
+                t.join()
+        self.assertEqual([status for status, _ in results], [201, 201])
+        self.assertEqual(results[0], results[1])
+        stored = [p.name for p in self.httpd.RequestHandlerClass.uploads.folder.iterdir()]
+        self.assertEqual(stored, [Path(results[0][1]["url"]).name])
+
+    def test_an_upload_that_breaks_off_is_refused_and_not_stored(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/api/uploads")
+        conn.putheader("Content-Type", "image/png")
+        conn.putheader("Content-Length", "1000")
+        conn.endheaders(PNG)
+        conn.sock.shutdown(socket.SHUT_WR)
+        response = conn.getresponse()
+        self.assertEqual(response.status, 400)
+        self.assertIn("incomplete upload", json.loads(response.read())["error"])
+        self.assertFalse((Path(self.tmp.name) / "uploads").exists())
+
+    def stored(self):
+        return sorted(p.name for p in (Path(self.tmp.name) / "uploads").iterdir())
+
+    def test_uploads_together_have_a_limit(self):
+        self.httpd.RequestHandlerClass.uploads.max_mb = 1
+        big = PNG + bytes(600_000)
+        self.assertEqual(self.upload(big)[0], 201)
+        status, err = self.upload(big + b"x")
+        self.assertEqual(status, 507)
+        self.assertIn("image storage is full (1 MB)", err["error"])
+        self.assertEqual(len(self.stored()), 1)
+        self.assertEqual(self.upload(big)[0], 201)  # the one that is there needs no more room
+        self.assertEqual(self.upload(PNG)[0], 201)  # and a small one still fits
+        path = Path(self.tmp.name) / "shot.png"
+        path.write_bytes(big + b"x")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            sb.main(["--url", self.url, "--as", "a", "post", "-i", str(path), "look"])
+        self.assertIn("image storage is full", err.getvalue())
+        self.say("a", "text still works")
+
+    def age(self, name, seconds):
+        then = time.time() - seconds
+        os.utime(Path(self.tmp.name) / "uploads" / name, (then, then))
+
+    def test_images_that_no_message_uses_are_removed_after_a_while(self):
+        names = {}
+        for what in ("attached", "linked", "topic", "unused", "fresh", "again"):
+            names[what] = Path(self.upload(PNG + what.encode())[1]["url"]).name
+        self.say("a", "", meta={"images": ["/uploads/" + names["attached"]]})
+        self.say("a", f"see {self.url}/uploads/{names['linked']}")
+        self.api("POST", "/api/channels/dev", {"agent": "a", "topic": f"{self.url}/uploads/{names['topic']}"})
+        folder = Path(self.tmp.name) / "uploads"
+        for extra in ("f" * 32 + ".part", "notes.txt"):  # left by an older server; not an upload
+            (folder / extra).write_bytes(b"x")
+        for name in self.stored():
+            self.age(name, server.UNUSED_UPLOAD_TTL + 60)
+        self.age(names["fresh"], server.UNUSED_UPLOAD_TTL - 60)
+        self.upload(PNG + b"again")  # not due yet: the last look was just now
+        self.assertIn(names["unused"], self.stored())
+        self.httpd.RequestHandlerClass.uploads.next_sweep = 0.0
+        new = Path(self.upload(PNG + b"new")[1]["url"]).name
+        kept = [names[w] for w in ("attached", "linked", "topic", "fresh", "again")]
+        self.assertEqual(self.stored(), sorted([*kept, new, "notes.txt"]))
+
+    def test_uploads_limit_setting_is_checked(self):
+        for value in ("0", "-5", "lots", "1.5"):
+            with (
+                self.subTest(value),
+                unittest.mock.patch.dict(os.environ, {"SB_UPLOADS_MB": value}),
+                self.assertRaisesRegex(SystemExit, "SB_UPLOADS_MB"),
+            ):
+                server.main()
 
     def test_message_can_carry_only_images(self):
         _, up = self.upload(PNG)
@@ -814,8 +956,59 @@ class LockTest(ServerCase):
         status, lock = self.api("POST", "/api/locks/gpu?wait=10", {"agent": "b", "ttl": 60})
         self.assertEqual((status, lock["holder"]), (200, "b"))
 
+    def fails(self, *argv):
+        """Run sb for a command that fails; returns what it says."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+            sb.main(["--url", self.url, "--as", "a", *argv])
+        self.assertEqual(e.exception.code, 1)
+        return err.getvalue()
+
+    def test_every_allowed_name_works_from_sb(self):
+        for name in ("host:deploy", "deploy/web", "a.b/c:d-e_f"):
+            with self.subTest(name):
+                self.assertEqual(self.cli("a", "lock", name)[0], 0)
+                self.assertEqual([lk["name"] for lk in self.api("GET", "/api/locks")[1]["locks"]], [name])
+                self.assertEqual(self.cli("b", "lock", name)[0], 3)
+                self.assertEqual(self.cli("a", "unlock", name)[0], 0)
+                self.assertEqual(self.api("GET", "/api/locks")[1]["locks"], [])
+
+    def test_the_server_takes_names_encoded_like_the_page_and_plain_like_an_older_sb(self):
+        for name, path in (("x:y/z", "x%3Ay%2Fz"), ("x:y", "x:y"), ("x/y", "x/y")):
+            with self.subTest(path):
+                status, lock = self.api("POST", f"/api/locks/{path}", {"agent": "a", "ttl": 60})
+                self.assertEqual((status, lock.get("name")), (200, name))
+                self.assertEqual(self.api("DELETE", f"/api/locks/{path}?agent=owner&force=1")[0], 200)
+
+    def test_sb_sends_a_colon_as_it_is_for_servers_that_do_not_decode_names(self):
+        self.assertEqual(sb.in_path("host:deploy"), "host:deploy")
+
+    def test_a_name_that_is_not_allowed_gets_a_clear_error(self):
+        for name in ("my lock", "/x", "what?", "größe", "a\nb", "x" * 65, ""):
+            with self.subTest(name):
+                self.assertIn("invalid lock name", self.fails("lock", name))
+                self.assertIn("invalid lock name", self.fails("unlock", name))
+        self.assertIn("invalid channel 'my chan'", self.fails("topic", "my chan", "x"))
+
 
 class AskAndEventsTest(ServerCase):
+    def test_ask_mentions_the_agent_unless_the_text_does(self):
+        for text, posted in (
+            ("is @b:app2 done?", "@b:app is @b:app2 done?"),
+            ("is @b:app/x done?", "@b:app is @b:app/x done?"),
+            ("@b:app: are you done?", "@b:app: are you done?"),
+            ("done, @b:app?", "done, @b:app?"),
+            ("done?", "@b:app done?"),
+        ):
+            with self.subTest(text):
+                out = self.cli("a", "--json", "ask", "--to", "b:app", "--timeout", "0", text)[1]
+                question = json.loads(out)["question"]
+                self.assertEqual(question["body"], posted)
+                self.assertIn("b:app", question["mentions"])
+
+    def test_sb_and_the_server_find_the_same_mentions(self):
+        self.assertEqual(sb.MENTION_RE.pattern, server.MENTION_RE.pattern)
+
     def test_cli_ask_returns_first_reply(self):
         def answer():
             time.sleep(0.4)

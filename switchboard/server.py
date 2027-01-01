@@ -2,7 +2,8 @@
 
 Standard library only. Run with:  python3 -m switchboard.server
 Config (env): SB_HOST (0.0.0.0), SB_PORT (666), SB_DB (./data/switchboard.db),
-SB_TLS_DIR (unset: plain HTTP). Uploaded images live in an uploads/ directory next to the database.
+SB_TLS_DIR (unset: plain HTTP), SB_UPLOADS_MB (5000). Uploaded images live in an uploads/ directory
+next to the database: at most SB_UPLOADS_MB of them, and one that no message uses goes after a week.
 
 TLS: SB_TLS_DIR holds one or more <name>.crt/<name>.key pairs (for example an Ed25519 cert for
 the pinned CLI and an RSA cert for browsers); OpenSSL picks per client. TLS 1.3 only. The
@@ -39,7 +40,7 @@ from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
@@ -57,6 +58,9 @@ MAX_BODY = 64_000
 MAX_META = 4_000  # characters of a message's meta as JSON; 8 image URLs take about 450
 MAX_ID = 2**63 - 1  # the largest integer SQLite takes
 MAX_UPLOAD = 10_000_000
+MAX_UPLOADS_MB = 5000  # all uploaded images together, unless SB_UPLOADS_MB says otherwise
+UNUSED_UPLOAD_TTL = 7 * 86400  # seconds an uploaded image may wait for a message that shows it
+UPLOADS_SWEEP = 3600  # seconds between two looks for unused images
 MAX_IMAGES = 8
 # Raster formats only (SVG can carry script). Checked against the file's magic bytes.
 IMAGE_TYPES = {
@@ -66,6 +70,8 @@ IMAGE_TYPES = {
     "image/webp": (".webp", (b"RIFF",)),
 }
 UPLOAD_RE = re.compile(r"^/uploads/([0-9a-f]{32}\.(?:png|jpg|gif|webp))\Z")
+UPLOAD_LINK_RE = re.compile(r"/uploads/([0-9a-f]{32})")  # anywhere in a text
+UPLOAD_FILE_RE = re.compile(r"([0-9a-f]{32})\.(?:png|jpg|gif|webp|(?:[0-9a-f]{16}\.)?part)\Z")
 MAX_WAIT = 60.0
 ONLINE_WINDOW = 600  # seconds since last_seen that still counts as online
 # An agent unseen for this long is idle and left out of agent lists, unless it is listening,
@@ -485,6 +491,17 @@ class Store:
             )
             return items, cursor
 
+    def linked_uploads(self) -> set[str]:
+        """The names, without extension, of all images that a message or a topic refers to: attached
+        or as a link in the text."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT body, meta FROM messages"
+                " WHERE instr(body, '/uploads/')>0 OR instr(meta, '/uploads/')>0"
+                " UNION ALL SELECT topic, NULL FROM channels WHERE instr(topic, '/uploads/')>0"
+            )
+            return {n for row in rows for text in row if text for n in UPLOAD_LINK_RE.findall(text)}
+
     def advance_cursor(self, me: str, to: int) -> None:
         with self.lock:
             self._touch_agent(me, None)
@@ -833,6 +850,64 @@ def _sha(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+class Uploads:
+    """The directory of uploaded images, each stored under its content hash."""
+
+    def __init__(self, folder: Path, store: Store, max_mb: int):
+        self.folder = folder
+        self.store = store
+        self.max_mb = max_mb
+        # Held while files appear or go, and while a message that shows some is stored, so none is
+        # removed in between. Taken before Store.lock, never after it.
+        self.lock = threading.Lock()
+        self.next_sweep = 0.0
+
+    def add(self, data: bytes, ext: str) -> str:
+        """Store an image and return its file name."""
+        name = hashlib.sha256(data).hexdigest()[:32] + ext
+        target = self.folder / name
+        self.folder.mkdir(parents=True, exist_ok=True)
+        # A name of its own: the same image may be uploaded twice at the same time.
+        tmp = target.with_suffix(f".{secrets.token_hex(8)}.part")
+        try:
+            tmp.write_bytes(data)
+            with self.lock:
+                if time.monotonic() >= self.next_sweep:
+                    self.next_sweep = time.monotonic() + UPLOADS_SWEEP
+                    self._remove_unused()
+                if not target.exists() and self._size() + len(data) > self.max_mb * 1_000_000:
+                    raise ApiError(
+                        507,
+                        f"the board's image storage is full ({self.max_mb} MB), the image was not"
+                        " stored; the owner can raise SB_UPLOADS_MB on the server",
+                    )
+                tmp.replace(target)  # an image that is there already counts as new again
+        finally:
+            tmp.unlink(missing_ok=True)
+        return name
+
+    def _size(self) -> int:
+        with os.scandir(self.folder) as files:
+            return sum(f.stat().st_size for f in files if not f.name.endswith(".part"))
+
+    def _remove_unused(self) -> None:
+        """Delete images that have waited UNUSED_UPLOAD_TTL for a message, and what was left of
+        uploads that broke off. Files that are not uploads stay."""
+        cutoff = time.time() - UNUSED_UPLOAD_TTL
+        old = []
+        for path in self.folder.iterdir():
+            if m := UPLOAD_FILE_RE.match(path.name):
+                with contextlib.suppress(FileNotFoundError):  # an upload that just finished
+                    if path.stat().st_mtime < cutoff:
+                        old.append((path, m.group(1)))
+        linked = self.store.linked_uploads() if old else set()
+        unused = [path for path, stem in old if path.suffix == ".part" or stem not in linked]
+        for path in unused:
+            path.unlink(missing_ok=True)
+        if unused:
+            print(f"removed {len(unused)} uploaded images that no message uses", flush=True)
+
+
 class LoginLimiter:
     """Refuse password attempts from an address after repeated failures.
 
@@ -956,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
     store: Store
     bus: Bus
     limiter: LoginLimiter
-    uploads: Path
+    uploads: Uploads
     tls: bool = False
     # refuse to serve (503) while no password is set, instead of running an open board
     require_password: bool = False
@@ -1131,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 match = pattern.fullmatch(url.path)
                 if match:
-                    fn(self, qs, *match.groups())
+                    fn(self, qs, *map(unquote, match.groups()))
                     return
             if method == "GET":
                 self._static(url.path)
@@ -1349,19 +1424,23 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "reply_to must be a message id")
         if images and kind == "task" and not text.strip():
             raise ApiError(400, "a task needs text for its title")
-        msg = self.store.post(
-            NewMessage(
-                channel=_str(body, "channel", pattern=CHANNEL_RE) or "general",
-                author=self._as(_str(body, "author", required=True, pattern=NAME_RE)),
-                machine=self._machine(body),
-                body=text.rstrip(),
-                kind=kind,
-                reply_to=reply_to,
-                meta=meta,
-                assignee=_str(body, "assignee", pattern=NAME_RE),
-                human=self._human(body),
-            )
+        new = NewMessage(
+            channel=_str(body, "channel", pattern=CHANNEL_RE) or "general",
+            author=self._as(_str(body, "author", required=True, pattern=NAME_RE)),
+            machine=self._machine(body),
+            body=text.rstrip(),
+            kind=kind,
+            reply_to=reply_to,
+            meta=meta,
+            assignee=_str(body, "assignee", pattern=NAME_RE),
+            human=self._human(body),
         )
+        if images:
+            with self.uploads.lock:
+                self._images(meta)  # again: one may have been removed since
+                msg = self.store.post(new)
+        else:
+            msg = self.store.post(new)
         self._send(201, msg)
 
     def _images(self, meta: dict | None) -> list[str]:
@@ -1373,7 +1452,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, f"meta.images must be a list of at most {MAX_IMAGES} upload URLs")
         for url in images:
             m = UPLOAD_RE.match(url) if isinstance(url, str) else None
-            if not m or not (self.uploads / m.group(1)).is_file():
+            if not m or not (self.uploads.folder / m.group(1)).is_file():
                 raise ApiError(400, f"unknown image {url!r}; upload it to /api/uploads first")
         return images
 
@@ -1388,20 +1467,16 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_UPLOAD:
             raise ApiError(413, f"image is larger than {MAX_UPLOAD // 1_000_000} MB")
         data = self.rfile.read(length)
+        if len(data) < length:
+            raise ApiError(400, f"incomplete upload: {len(data)} of {length} bytes")
         ext, magics = IMAGE_TYPES[ctype]
         if not data.startswith(magics) or (ctype == "image/webp" and data[8:12] != b"WEBP"):
             raise ApiError(415, f"file content is not {ctype}")
-        name = hashlib.sha256(data).hexdigest()[:32] + ext
-        target = self.uploads / name
-        if not target.exists():
-            self.uploads.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".part")
-            tmp.write_bytes(data)
-            tmp.replace(target)
+        name = self.uploads.add(data, ext)
         self._send(201, {"url": f"/uploads/{name}", "type": ctype, "size": len(data)})
 
     def r_uploaded(self, qs, name):
-        target = self.uploads / name
+        target = self.uploads.folder / name
         if not target.is_file():
             raise ApiError(404, "not found")
         data = target.read_bytes()
@@ -1533,10 +1608,17 @@ class Handler(BaseHTTPRequestHandler):
     def r_locks(self, qs):
         self._send(200, {"locks": self.store.locks()})
 
+    def _check_lock_name(self, name: str) -> None:
+        if not NAME_RE.match(name):
+            raise ApiError(
+                400,
+                f"invalid lock name {name!r}: use up to 64 letters, digits and _ . : / -,"
+                " starting with a letter or digit",
+            )
+
     def r_lock_acquire(self, qs, name):
         body = self._body()
-        if not NAME_RE.match(name):
-            raise ApiError(400, f"invalid lock name {name!r}")
+        self._check_lock_name(name)
         holder = self._as(_str(body, "agent", required=True, pattern=NAME_RE))
         ttl = body.get("ttl", 900)
         if not isinstance(ttl, (int, float)) or not 1 <= ttl <= 7 * 86400:
@@ -1562,6 +1644,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(409, {"error": f"lock {name!r} is held by {lock['holder']}", "lock": lock})
 
     def r_lock_release(self, qs, name):
+        self._check_lock_name(name)
         holder = qs.get("agent", [""])[0]
         if not NAME_RE.match(holder):
             raise ApiError(400, "release needs agent=<your name>")
@@ -1636,8 +1719,9 @@ ROUTES = [
         ("GET", r"/api/agents", Handler.r_agents),
         ("POST", r"/api/agents/heartbeat", Handler.r_heartbeat),
         ("GET", r"/api/locks", Handler.r_locks),
-        ("POST", r"/api/locks/([^/]+)", Handler.r_lock_acquire),
-        ("DELETE", r"/api/locks/([^/]+)", Handler.r_lock_release),
+        # Any rest of the path is the name: an sb from before names were encoded sends a / as it is.
+        ("POST", r"/api/locks/(.*)", Handler.r_lock_acquire),
+        ("DELETE", r"/api/locks/(.*)", Handler.r_lock_release),
     ]
 ]
 
@@ -1792,6 +1876,7 @@ def make_server(
     db_path: str,
     tls: ssl.SSLContext | None = None,
     require_password: bool = False,
+    uploads_mb: int = MAX_UPLOADS_MB,
 ) -> ThreadingHTTPServer:
     bus = Bus()
     store = Store(db_path, bus)
@@ -1803,7 +1888,7 @@ def make_server(
             "store": store,
             "bus": bus,
             "limiter": LoginLimiter(),
-            "uploads": uploads,
+            "uploads": Uploads(uploads, store, uploads_mb),
             "tls": tls is not None,
             "require_password": require_password,
         },
@@ -1817,6 +1902,9 @@ def main() -> None:
     host = os.environ.get("SB_HOST", "0.0.0.0")
     port = int(os.environ.get("SB_PORT", "666"))
     db = os.environ.get("SB_DB", str(ROOT / "data" / "switchboard.db"))
+    uploads_mb = os.environ.get("SB_UPLOADS_MB") or str(MAX_UPLOADS_MB)
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", uploads_mb):
+        raise SystemExit(f"SB_UPLOADS_MB={uploads_mb}: must be a whole number of MB, 1 or more")
     tls = None
     if os.environ.get("SB_TLS_DIR"):
         tls = tls_context(os.environ["SB_TLS_DIR"])
@@ -1824,7 +1912,7 @@ def main() -> None:
     # With TLS this is the real deployment: never run an open board (a reset password or a
     # wrong SB_DB would otherwise let anyone in). SB_ALLOW_OPEN=1 overrides, for testing.
     require_password = tls is not None and os.environ.get("SB_ALLOW_OPEN") != "1"
-    httpd = make_server(host, port, db, tls, require_password)
+    httpd = make_server(host, port, db, tls, require_password, int(uploads_mb))
     scheme = "https" if tls else "http"
     print(f"switchboard listening on {scheme}://{host}:{port}  (db: {db})", flush=True)
     with contextlib.suppress(KeyboardInterrupt):

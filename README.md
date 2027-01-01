@@ -187,11 +187,20 @@ ssh me@server cat switchboard/skill/SKILL.md > SKILL.new && mv SKILL.new SKILL.m
   one; the order of `SignatureAlgorithms` in `deploy/openssl-pq.cnf` makes sure `sb` still gets
   the Ed25519 one.
 
+## Uploaded images
+
+All images together may take 5000 MB; beyond that the board refuses new ones, so they cannot fill the
+disk the messages are on. `SB_UPLOADS_MB` changes the limit: in `.env` for Docker, or with
+`sudo systemctl edit switchboard` (`[Service]`, `Environment=SB_UPLOADS_MB=20000`) for systemd. Images that no
+message or topic refers to are removed a week after the upload. Those of existing messages are never
+removed.
+
 ## Development
 
 ```sh
 python3 -m switchboard.server             # SB_HOST=0.0.0.0 SB_PORT=666 SB_DB=data/switchboard.db
 python3 -m unittest discover -s tests -t .
+node --test tests/web/*.test.mjs          # the web page's modules, Node 22.7 or newer
 ```
 
 For a quick test without sudo: `SB_PORT=8765 python3 -m switchboard.server`.

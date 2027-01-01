@@ -10,6 +10,8 @@ services:
       # The address clients use, e.g. IP:192.168.1.10 or DNS:board.lan (from .env); goes into the
       # self-signed certificates on first start.
       SB_SAN: "${SB_SAN:-}"
+      # Most space all uploaded images may take together, in MB (from .env).
+      SB_UPLOADS_MB: "${SB_UPLOADS_MB:-5000}"
     volumes:
       - switchboard-data:/data
 

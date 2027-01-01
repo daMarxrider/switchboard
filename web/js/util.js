@@ -73,7 +73,7 @@ const INLINE_PARTS = [
 const INLINE_RE = new RegExp(INLINE_PARTS.map((r) => r.source).join("|"), "g");
 // Markdown messages also get [text](url), *italic*, _italic_ and ~~strike~~.
 const MD_PARTS = [
-  /\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/, // [text](url)
+  /\[[^[\]\n]+\]\(https?:\/\/[^\s)]{1,4000}\)/, // [text](url); neither part may scan on for a whole message
   /~~[^~\n]+~~/, // strike
   /(?<!\w)\*[^*\s](?:[^*\n]*[^*\s])?\*(?!\w)/, // *italic*
   /(?<![\w])_[^_\s](?:[^_\n]*[^_\s])?_(?![\w])/, // _italic_
@@ -151,11 +151,17 @@ export function richText(text, ctx) {
 // Built from DOM nodes only (never innerHTML), so message text cannot inject markup.
 
 const FENCE_RE = /^ {0,3}(```|~~~)/;
-const HEADING_RE = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const HEADING_RE = /^ {0,3}(#{1,6})\s(.*)$/s;
 const HR_RE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
 const QUOTE_RE = /^ {0,3}> ?/;
-const ITEM_RE = /^( *)([-*+]|\d{1,9}[.)])\s+(.*)$/;
-const TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const ITEM_RE = /^( *)([-*+]|\d{1,9}[.)])\s+(.*)$/s;
+
+/** A heading's text without the closing marks: "## Title ##". */
+function headingText(text) {
+  let end = text.trimEnd().length;
+  while (text[end - 1] === "#") end -= 1;
+  return text.slice(0, end).trim();
+}
 
 function cells(line) {
   let row = line.trim();
@@ -164,10 +170,15 @@ function cells(line) {
   return row.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
 }
 
+/** The line between a table's head and its rows: | --- | :-: | */
+function isTableSep(line) {
+  return line !== undefined && /^[\s|:-]*$/.test(line) && cells(line).every((c) => /^:?-+:?$/.test(c));
+}
+
 function startsBlock(line, next) {
   return (
     FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line) || QUOTE_RE.test(line) ||
-    ITEM_RE.test(line) || (line.includes("|") && next !== undefined && TABLE_SEP_RE.test(next) && next.includes("-"))
+    ITEM_RE.test(line) || (line.includes("|") && isTableSep(next))
   );
 }
 
@@ -181,8 +192,9 @@ function table(lines, i, ctx) {
   const rows = [];
   let j = i + 2;
   while (j < lines.length && lines[j].trim() && lines[j].includes("|")) {
-    const row = cells(lines[j]);
-    rows.push(h("tr", {}, head.map((_, col) => cell("td", row[col] ?? "", col))));
+    const row = cells(lines[j]).slice(0, head.length);
+    const missing = head.length - row.length; // one cell for all of them: a wide head and many rows add up
+    rows.push(h("tr", {}, row.map((text, col) => cell("td", text, col)), missing ? h("td", { colspan: missing }) : null));
     j += 1;
   }
   const node = h(
@@ -193,7 +205,7 @@ function table(lines, i, ctx) {
   return [node, j];
 }
 
-function list(lines, i, ctx) {
+function list(lines, i, ctx, depth) {
   const first = lines[i].match(ITEM_RE);
   const indent = first[1].length;
   const ordered = /\d/.test(first[2]);
@@ -218,9 +230,9 @@ function list(lines, i, ctx) {
       body.push(line.slice(Math.min(lead, indent + 2)));
       j += 1;
     }
-    const task = body[0].match(/^\[([ xX])\]\s+(.*)$/);
+    const task = body[0].match(/^\[([ xX])\]\s+(.*)$/s);
     if (task) body[0] = task[2];
-    const content = blocks(body, ctx, true);
+    const content = blocks(body, ctx, depth + 1, true);
     items.push(
       h("li", task ? { class: "task-item" } : {}, task ? h("input", { type: "checkbox", disabled: true, checked: task[1] !== " " }) : null, content),
     );
@@ -229,7 +241,10 @@ function list(lines, i, ctx) {
   return [h(ordered ? "ol" : "ul", ordered && start !== 1 ? { start } : {}, items), j];
 }
 
-function blocks(lines, ctx, tight = false) {
+const MAX_DEPTH = 20; // lists and quotes inside each other; what is deeper stays as it was typed
+
+function blocks(lines, ctx, depth = 0, tight = false) {
+  if (depth > MAX_DEPTH) return [h("p", {}, lines.join("\n"))];
   const out = [];
   let i = 0;
   while (i < lines.length) {
@@ -246,12 +261,12 @@ function blocks(lines, ctx, tight = false) {
     }
     const heading = line.match(HEADING_RE);
     if (heading) {
-      out.push(h(`h${Math.min(heading[1].length + 2, 6)}`, { class: "md-h" }, inline(heading[2], ctx)));
+      out.push(h(`h${Math.min(heading[1].length + 2, 6)}`, { class: "md-h" }, inline(headingText(heading[2]), ctx)));
       i += 1;
       continue;
     }
     if (HR_RE.test(line)) { out.push(h("hr")); i += 1; continue; }
-    if (line.includes("|") && TABLE_SEP_RE.test(lines[i + 1] ?? "") && lines[i + 1].includes("-")) {
+    if (line.includes("|") && isTableSep(lines[i + 1])) {
       const [node, next] = table(lines, i, ctx);
       out.push(node);
       i = next;
@@ -260,11 +275,11 @@ function blocks(lines, ctx, tight = false) {
     if (QUOTE_RE.test(line)) {
       const quoted = [];
       while (i < lines.length && QUOTE_RE.test(lines[i])) quoted.push(lines[i++].replace(QUOTE_RE, ""));
-      out.push(h("blockquote", {}, blocks(quoted, ctx)));
+      out.push(h("blockquote", {}, blocks(quoted, ctx, depth + 1)));
       continue;
     }
     if (ITEM_RE.test(line)) {
-      const [node, next] = list(lines, i, ctx);
+      const [node, next] = list(lines, i, ctx, depth);
       out.push(node);
       i = next;
       continue;
@@ -281,6 +296,23 @@ function blocks(lines, ctx, tight = false) {
 /** Render a markdown message: tables, headings, lists, quotes, rules, fences, inline marks. */
 export function markdown(text, ctx) {
   return h("div", { class: "md" }, blocks(text.replace(/\r\n?/g, "\n").split("\n"), { ...ctx, md: true }));
+}
+
+function imagesNode(images) {
+  if (!Array.isArray(images) || !images.length) return null;
+  return h(
+    "div",
+    { class: "images" },
+    images.map((url) =>
+      h("a", { href: url, target: "_blank", rel: "noopener" }, h("img", { src: url, alt: "Attached image", loading: "lazy" })),
+    ),
+  );
+}
+
+/** What a message or task says: its text, as markdown if it asks for that, and its images. */
+export function messageContent(msg, ctx) {
+  const text = msg.meta?.format === "markdown" ? markdown : richText;
+  return [msg.body ? text(msg.body, ctx) : null, imagesNode(msg.meta?.images)].flat();
 }
 
 export function firstLine(text, max = 90) {

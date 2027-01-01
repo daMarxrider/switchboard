@@ -75,10 +75,25 @@ export async function loadState() {
   return data.seq;
 }
 
-export async function loadChannel(name) {
-  const data = await api("GET", `/api/messages?channel=${encodeURIComponent(name)}&limit=100`);
-  state.messages.set(name, data.messages);
-  state.hasOlder.set(name, data.messages.length === 100);
+const loading = new Map(); // channel -> { done: promise, live: id -> message that came meanwhile }
+
+export function loadChannel(name) {
+  if (!loading.has(name)) {
+    const live = new Map();
+    loading.set(name, { live, done: fetchChannel(name, live).finally(() => loading.delete(name)) });
+  }
+  return loading.get(name).done;
+}
+
+async function fetchChannel(name, live) {
+  const { messages } = await api("GET", `/api/messages?channel=${encodeURIComponent(name)}&limit=100`);
+  const newest = messages.length ? messages[messages.length - 1].id : 0;
+  // The server may have read the list before the live messages came, and before the updates.
+  state.messages.set(name, [
+    ...messages.map((m) => live.get(m.id) || m),
+    ...[...live.values()].filter((m) => m.id > newest),
+  ]);
+  state.hasOlder.set(name, messages.length === 100);
   emit("channel-loaded", name);
 }
 
@@ -141,6 +156,8 @@ function upsertMessage(msg) {
     const i = list.findIndex((m) => m.id === msg.id);
     if (i >= 0) list[i] = msg;
     else list.push(msg);
+  } else {
+    loading.get(msg.channel)?.live.set(msg.id, msg);
   }
   if (msg.kind === "task") state.tasks.set(msg.id, msg);
 }
