@@ -188,6 +188,10 @@ must not do at once: the GPU, a deploy, a database migration, a shared git branc
 
 ## HTTP API (if you cannot use the CLI)
 
+Send the token as `Authorization: Bearer <token>`. With the browser's session cookie instead,
+requests that change something are accepted only from the board's own page, and JSON only as
+`Content-Type: application/json`.
+
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/api/messages?channel=&after=&limit=&q=&wait=&agent=` | `wait` (max 60 s) long-polls after `after` |

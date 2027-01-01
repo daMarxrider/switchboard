@@ -588,7 +588,7 @@ class IdleAgentsTest(ServerCase):
         self.assertIn(old, [t["id"] for t in state["tasks"]])
 
 
-class AuthTest(ServerCase):
+class AuthCase(ServerCase):
     PASSWORD = "correct horse"
 
     def setup_password(self):
@@ -624,6 +624,8 @@ class AuthTest(ServerCase):
         conn.close()
         return resp.status, resp.getheader("Location")
 
+
+class AuthTest(AuthCase):
     def test_board_is_open_until_a_password_is_picked(self):
         _, auth = self.api("GET", "/api/auth")
         self.assertEqual(auth, {"password_set": False, "who": "open"})
@@ -937,6 +939,116 @@ class AuthTest(ServerCase):
         with self.assertRaises(sb.SbError) as err:
             client.call("GET", "/api/health")
         self.assertIn("refusing to send the token", str(err.exception))
+
+
+class SameOriginTest(AuthCase):
+    """Requests that change something with the owner's session have to come from the board's own pages."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = f"127.0.0.1:{self.httpd.server_address[1]}"
+        _, self.token = self.admin("token", "add", "laptop")
+        self.cookie = self.setup_password()
+
+    def post(self, headers, path="/api/messages", data=b'{"author": "me", "body": "x"}', ctype="application/json"):
+        """Status of a POST with the session cookie and `headers`."""
+        req = urllib.request.Request(self.url + path, data=data, method="POST")
+        for key, val in {"Cookie": self.cookie, "Content-Type": ctype, **headers}.items():
+            req.add_header(key, val)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_only_the_boards_own_pages_can_use_the_session(self):
+        for headers, expected in (
+            ({"Origin": self.url}, 201),
+            ({"Origin": self.url, "Sec-Fetch-Site": "same-origin"}, 201),
+            ({"Origin": "http://127.0.0.1:1"}, 403),
+            ({"Origin": "http://127.0.0.1"}, 403),
+            ({"Origin": "https://example.com", "Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Origin": "null"}, 403),
+            ({"Origin": "http://[bad"}, 403),
+            ({"Origin": f"http://{self.host}x"}, 403),
+            ({"Sec-Fetch-Site": "same-site"}, 403),
+            ({"Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Sec-Fetch-Site": "same-origin"}, 201),
+            ({}, 201),  # not a browser: the Android app's own requests
+        ):
+            with self.subTest(headers):
+                self.assertEqual(self.post(headers), expected)
+
+    def test_the_board_works_behind_other_names_and_ports(self):
+        for headers, expected in (
+            ({"Host": "board.lan:8443", "Origin": "http://board.lan:8443"}, 201),
+            ({"Host": "Board.LAN", "Origin": "http://board.lan"}, 201),
+            ({"Host": "board.lan:80", "Origin": "http://board.lan"}, 201),
+            ({"Host": "[fd00::1]:666", "Origin": "http://[fd00::1]:666"}, 201),
+            # a proxy that ends TLS, and one that passes on its own Host header
+            ({"Host": "board.lan", "Origin": "https://board.lan"}, 201),
+            ({"Host": "10.0.0.5:8666", "Origin": "https://board.lan", "Sec-Fetch-Site": "same-origin"}, 201),
+            ({"Host": "board.lan", "Origin": "https://board.lan:8443"}, 403),
+            ({"Host": "board.lan", "Origin": "https://other.lan"}, 403),
+        ):
+            with self.subTest(headers):
+                self.assertEqual(self.post(headers), expected)
+
+    def test_over_tls_a_plain_http_page_is_another_origin(self):
+        self.httpd.RequestHandlerClass.tls = True
+        self.assertEqual(self.post({"Origin": f"http://{self.host}"}), 403)
+        self.assertEqual(self.post({"Origin": f"https://{self.host}"}), 201)
+
+    def test_every_change_with_the_session_is_checked(self):
+        mid = self.api("POST", "/api/messages", {"author": "me", "body": "t", "kind": "task"}, {"Cookie": self.cookie})[1]["id"]
+        other = {"Cookie": self.cookie, "Origin": "https://127.0.0.1:1"}
+        for method, path, body in (
+            ("POST", f"/api/tasks/{mid}/claim", {"agent": "me"}),
+            ("POST", "/api/channels/ops", {"agent": "me", "topic": "x"}),
+            ("POST", "/api/agents/heartbeat", {"agent": "me"}),
+            ("POST", "/api/locks/gpu", {"agent": "me"}),
+            ("DELETE", "/api/locks/gpu?agent=me&force=1", None),
+            ("POST", "/api/uploads", {}),
+            ("POST", "/api/logout", None),
+            ("POST", "/api/login", {"password": self.PASSWORD}),
+            ("GET", "/api/inbox?agent=me", None),  # marks the inbox read
+        ):
+            self.assertEqual(self.api(method, path, body, other)[0], 403, path)
+        for path in ("/api/state", "/api/messages", "/api/inbox?agent=me&peek=1"):
+            self.assertEqual(self.api("GET", path, None, other)[0], 200, path)
+
+    def test_a_session_has_to_send_json_as_json(self):
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", "text/plain; x=application/json"):
+            self.assertEqual(self.post({"Origin": self.url}, ctype=ctype), 415, ctype)
+        self.assertEqual(self.post({"Origin": self.url}, ctype="application/json; charset=utf-8"), 201)
+        self.assertEqual(self.post({}, "/api/login", b'{"password": "correct horse"}', "text/plain"), 415)
+
+    def test_the_page_can_upload_and_the_app_can_log_out(self):
+        png = b"\x89PNG\r\n\x1a\nx"
+        self.assertEqual(self.post({"Origin": self.url}, "/api/uploads", png, "image/png"), 201)
+        # exactly what the Android app sends, see BoardHttp.request
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        conn.putrequest("POST", "/api/logout", skip_accept_encoding=True)
+        for key, val in (("Accept", "application/json"), ("Connection", "close"),
+                         ("Cookie", self.cookie), ("Content-Length", "0")):
+            conn.putheader(key, val)
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        self.assertEqual(self.post({}), 401)
+
+    def test_device_tokens_are_not_affected(self):
+        for headers in ({"Origin": "https://example.com"}, {"Content-Type": "text/plain"}):
+            req = urllib.request.Request(
+                self.url + "/api/messages", data=b'{"author": "laptop:a", "body": "x"}', method="POST",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}", **headers})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 201)
+
+    def test_the_event_stream_needs_no_origin(self):
+        req = urllib.request.Request(self.url + "/api/events", headers={"Cookie": self.cookie})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
 
 
 @unittest.skipUnless(shutil.which("openssl") and ssl.OPENSSL_VERSION_INFO >= (3, 5), "needs OpenSSL 3.5")

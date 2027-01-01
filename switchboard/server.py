@@ -37,7 +37,7 @@ from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
@@ -884,6 +884,19 @@ STATIC_TYPES = {
 }
 
 
+def same_origin(origin: str, host: str, tls: bool) -> bool:
+    """Whether a page at `origin` (the Origin header) is the board itself, addressed as `host` (the
+    Host header). Without `tls` a proxy may have ended TLS, so the scheme is not compared then."""
+    try:
+        page, board = urlsplit(origin), urlsplit(f"//{host}")
+        default = {"https": 443, "http": 80}.get(page.scheme)
+        if default is None or not page.hostname or (tls and page.scheme != "https"):
+            return False
+        return (page.hostname, page.port or default) == (board.hostname, board.port or default)
+    except ValueError:  # not a URL
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Switchboard/1"
     timeout = REQUEST_TIMEOUT  # SSE and long-polls write at least every AUTH_RECHECK seconds
@@ -939,6 +952,10 @@ class Handler(BaseHTTPRequestHandler):
         length = self._length()
         if length > 1_000_000:
             raise ApiError(413, "request body too large")
+        # A page elsewhere can send a form or plain text without asking first, but not JSON.
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if length and self.cred[0] == "session" and ctype != "application/json":
+            raise ApiError(415, "send the body as Content-Type: application/json")
         raw = self.rfile.read(length) if length else b"{}"
         try:
             body = json.loads(raw or b"{}")
@@ -978,6 +995,21 @@ class Handler(BaseHTTPRequestHandler):
             self.who, self.cred = "owner", ("session", session)
             return True
         return False
+
+    def _require_own_page(self) -> None:
+        """Refuse a change that another web page makes with the owner's session: a browser adds the
+        cookie by itself, and SameSite does not tell ports of one host apart. Browsers say where a
+        request comes from; without either header it is not from one (the Android app's own
+        requests). Device tokens are never sent by a browser on its own."""
+        if self.cred[0] == "token":
+            return
+        origin, site = self.headers.get("Origin"), self.headers.get("Sec-Fetch-Site")
+        if origin is not None and same_origin(origin, self.headers.get("Host") or "", self.tls):
+            return
+        # Also right behind a proxy that replaces the Host header.
+        if site == "same-origin" or (origin is None and site is None):
+            return
+        raise ApiError(403, "this request does not come from the board's own page")
 
     def _still_authorized(self) -> bool:
         """Whether the credential this request started with is still good."""
@@ -1034,6 +1066,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self._authorize(method, url.path):
                 return
+            if method != "GET":
+                self._require_own_page()
             for m, pattern, fn in ROUTES:
                 if m != method:
                     continue
@@ -1327,6 +1361,8 @@ class Handler(BaseHTTPRequestHandler):
         self._as(me)
         wait = _float(qs, "wait", 0.0, MAX_WAIT)
         peek = qs.get("peek", ["0"])[0] == "1"
+        if not peek:  # marks messages as read
+            self._require_own_page()
         after = _int(qs, "after", lo=0)
         cursor_box = {}
 
