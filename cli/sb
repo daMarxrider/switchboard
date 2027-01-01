@@ -591,7 +591,7 @@ def cmd_wait(c: Client, args) -> None:
     mark_read(c, unconfirmed)
 
 
-def _latest_id(c: Client, channel: str) -> int:
+def _latest_id(c: Client, channel: str | None) -> int:
     msgs = c.get("/api/messages", channel=channel, limit=1)["messages"]
     return msgs[-1]["id"] if msgs else 0
 
@@ -689,7 +689,7 @@ def cmd_release(c: Client, args) -> None:
 def cmd_next(c: Client, args) -> None:
     """Claim the oldest open task addressed to me (or to anyone), optionally waiting for one."""
 
-    def fetch(_w):
+    def claim():
         tasks = c.get("/api/tasks", status="open", channel=args.channel)["tasks"]
         for m in tasks:
             if m["task"]["assignee"] not in (None, c.agent):
@@ -701,14 +701,19 @@ def cmd_next(c: Client, args) -> None:
                     raise
         return None
 
-    def fetch_waiting(w):
-        got = fetch(0)
-        if got or w <= 0:
-            return got
-        c.get("/api/inbox", agent=c.agent, peek="1", wait=min(w, 30), timeout=w + 15)
-        return fetch(0)
+    latest = _latest_id(c, args.channel) if args.wait else 0  # before the first look: none is missed
 
-    m = poll(fetch_waiting, args.wait) if args.wait else fetch(0)
+    def fetch(w):
+        """Whatever makes a task available (new, released, reopened) also posts a message."""
+        nonlocal latest
+        c.get(
+            "/api/messages", channel=args.channel, after=latest, limit=1, wait=w, agent=c.agent,
+            timeout=w + 15,
+        )
+        latest = _latest_id(c, args.channel)
+        return claim()
+
+    m = claim() or (poll(fetch, args.wait) if args.wait else None)
     if not m:
         emit(args, {"task": None}, ["(no open task for you)"])
         sys.exit(EXIT_TIMEOUT)

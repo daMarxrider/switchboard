@@ -332,6 +332,60 @@ class TaskTest(ServerCase):
         code, _ = self.cli("w2", "next")
         self.assertEqual(code, 2)
 
+    def next_waiting(self, agent, *argv, during=()):
+        """`sb next --wait` with functions called 0.5 s apart while it waits; returns its exit code,
+        output, how long it took and how often it asked for the tasks."""
+        asked = []
+        get = sb.Client.get
+
+        def counting(client, path, *args, **kw):
+            asked.append(path)
+            return get(client, path, *args, **kw)
+
+        for i, fn in enumerate(during):
+            threading.Timer(0.5 * (i + 1), fn).start()
+        start = time.monotonic()
+        with unittest.mock.patch.object(sb.Client, "get", counting):
+            code, out = self.cli(agent, "next", *argv)
+        return code, out, time.monotonic() - start, asked.count("/api/tasks")
+
+    def test_cli_next_waits_quietly_with_an_unread_message(self):
+        self.say("boss", "@w1 read me some time")
+        code, _, took, asked = self.next_waiting("w1", "--wait", "3")
+        self.assertEqual(code, 2)
+        self.assertGreater(took, 2.5)
+        self.assertLessEqual(asked, 2)
+        self.assertEqual(len(self.api("GET", "/api/inbox?agent=w1")[1]["messages"]), 1)
+
+    def test_cli_next_takes_a_task_for_anyone_as_soon_as_it_is_there(self):
+        code, out, took, _ = self.next_waiting(
+            "w1", "--wait", "8", during=[lambda: self.say("boss", "for anyone", kind="task")]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("for anyone", out)
+        self.assertLess(took, 4)
+
+    def test_cli_next_goes_on_waiting_after_messages_and_tasks_that_are_not_for_it(self):
+        code, out, took, _ = self.next_waiting("w1", "-c", "dev", "--wait", "10", during=[
+            lambda: self.say("boss", "hello", channel="dev"),
+            lambda: self.say("boss", "for w2", channel="dev", kind="task", assignee="w2"),
+            lambda: self.say("boss", "elsewhere", kind="task"),
+            lambda: self.say("boss", "the one", channel="dev", kind="task"),
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("the one", out)
+        self.assertLess(took, 6)
+
+    def test_cli_next_takes_a_task_that_is_released_while_it_waits(self):
+        task = self.say("boss", "started before", kind="task")["id"]
+        self.api("POST", f"/api/tasks/{task}/claim", {"agent": "w2"})
+        code, out, took, _ = self.next_waiting("w1", "--wait", "8", during=[
+            lambda: self.api("POST", f"/api/tasks/{task}/release", {"agent": "w2"})
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("started before", out)
+        self.assertLess(took, 4)
+
     def test_cli_next_prints_the_claimed_task_title(self):
         self.say("boss", "ship the thing\nsteps here", kind="task")
         _, out = self.cli("w1", "next")
