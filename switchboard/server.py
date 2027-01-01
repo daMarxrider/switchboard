@@ -44,8 +44,9 @@ WEB_DIR = ROOT / "web"
 CLI_PATH = ROOT / "cli" / "sb"
 GUIDE_PATH = ROOT / "AGENTS.md"
 
-CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$")
+# \Z, not $, which would also let a line break at the end through
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}\Z")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}\Z")
 MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9_.:/-]*)")
 KINDS = {"msg", "task", "result", "status", "note"}
 FORMATS = {"markdown"}  # meta.format values; absent means the plain board subset
@@ -60,7 +61,7 @@ IMAGE_TYPES = {
     "image/gif": (".gif", (b"GIF87a", b"GIF89a")),
     "image/webp": (".webp", (b"RIFF",)),
 }
-UPLOAD_RE = re.compile(r"^/uploads/([0-9a-f]{32}\.(?:png|jpg|gif|webp))$")
+UPLOAD_RE = re.compile(r"^/uploads/([0-9a-f]{32}\.(?:png|jpg|gif|webp))\Z")
 MAX_WAIT = 60.0
 ONLINE_WINDOW = 600  # seconds since last_seen that still counts as online
 # An agent unseen for this long is idle and left out of agent lists, unless it is listening,
@@ -215,6 +216,24 @@ def _unescape(m: re.Match) -> str:
     return "\\n" if len(m.group()) == 3 else "\n"
 
 
+# Line breaks, control characters (C0, DEL, C1) and bidirectional controls: in a field shown on one
+# line they could make it look like something else.
+NOT_ONE_LINE_RE = re.compile(
+    "[\x00-\x20\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+"
+)
+
+
+def one_line(text: str) -> str:
+    """`text` as a single line: each run of spaces, line breaks and control characters is one space."""
+    return NOT_ONE_LINE_RE.sub(" ", text).strip()
+
+
+def one_line_row(row: sqlite3.Row) -> dict:
+    """An agent, channel or lock, whose text fields are all one-line ones. Cleaned on the way out
+    as well, for rows that an older server stored."""
+    return {k: one_line(v) if isinstance(v, str) else v for k, v in dict(row).items()}
+
+
 def parse_mentions(body: str) -> list[str]:
     seen: list[str] = []
     for raw in MENTION_RE.findall(body):
@@ -278,7 +297,7 @@ class Store:
             "id": row["id"],
             "channel": row["channel"],
             "author": row["author"],
-            "machine": row["machine"],
+            "machine": one_line(row["machine"]) if row["machine"] else None,
             "kind": row["kind"],
             "body": row["body"],
             "reply_to": row["reply_to"],
@@ -304,7 +323,7 @@ class Store:
 
     def task(self, tid: int) -> dict | None:
         row = self.db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
-        return dict(row) if row else None
+        return {**dict(row), "title": one_line(row["title"])} if row else None
 
     def channel(self, name: str) -> dict | None:
         with self.lock:
@@ -312,20 +331,20 @@ class Store:
                 CHANNEL_SQL + " WHERE c.name=? GROUP BY c.name",
                 (name,),
             ).fetchone()
-            return dict(row) if row else None
+            return one_line_row(row) if row else None
 
     def channels(self) -> list[dict]:
         with self.lock:
             rows = self.db.execute(
                 CHANNEL_SQL + " GROUP BY c.name ORDER BY (c.name='general') DESC, c.name"
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [one_line_row(r) for r in rows]
 
     def agent(self, name: str) -> dict | None:
         row = self.db.execute("SELECT * FROM agents WHERE name=?", (name,)).fetchone()
         if not row:
             return None
-        d = dict(row)
+        d = one_line_row(row)
         d.pop("inbox_cursor", None)
         d["online"] = time.time() - d["last_seen"] < ONLINE_WINDOW
         d["is_human"] = bool(d["is_human"])
@@ -339,6 +358,7 @@ class Store:
     @contextlib.contextmanager
     def listening(self, name: str, on: str):
         """Mark `name` as reachable right now while it blocks in a long-poll."""
+        on = one_line(on)[:100]
         with self.lock:
             entry = self.listeners.setdefault(name, {"n": 0, "on": on, "until": 0.0})
             entry["n"] += 1
@@ -461,7 +481,7 @@ class Store:
     def locks(self) -> list[dict]:
         with self.lock:
             self._expire_locks()
-            return [dict(r) for r in self.db.execute("SELECT * FROM locks ORDER BY name")]
+            return [one_line_row(r) for r in self.db.execute("SELECT * FROM locks ORDER BY name")]
 
     def _expire_locks(self) -> None:
         now = time.time()
@@ -506,7 +526,7 @@ class Store:
                 )
                 mid = cur.lastrowid
                 if nm.kind == "task":
-                    title = nm.body.strip().splitlines()[0][:200]
+                    title = one_line(nm.body.strip().splitlines()[0])[:200]
                     self.db.execute(
                         "INSERT INTO tasks(id, title, status, assignee, updated_at)"
                         " VALUES (?,?,?,?,?)",
@@ -630,7 +650,7 @@ class Store:
         with self.lock:
             self._touch_agent(name, machine, human)
             if status is not None:
-                self.db.execute("UPDATE agents SET status=? WHERE name=?", (status[:200], name))
+                self.db.execute("UPDATE agents SET status=? WHERE name=?", (one_line(status)[:200], name))
             a = self.agent(name)
             self.bus.publish("agent", a)
             return a
@@ -641,7 +661,7 @@ class Store:
             row = self.db.execute("SELECT * FROM locks WHERE name=?", (name,)).fetchone()
             now = time.time()
             if row and row["holder"] != holder:
-                return False, dict(row)
+                return False, one_line_row(row)
             self._touch_agent(holder, None)
             self.db.execute(
                 "INSERT INTO locks(name, holder, note, acquired_at, expires_at) VALUES (?,?,?,?,?)"
@@ -649,7 +669,9 @@ class Store:
                 " expires_at=excluded.expires_at",
                 (name, holder, note, now, now + ttl),
             )
-            lock = dict(self.db.execute("SELECT * FROM locks WHERE name=?", (name,)).fetchone())
+            lock = one_line_row(
+                self.db.execute("SELECT * FROM locks WHERE name=?", (name,)).fetchone()
+            )
             self.bus.publish("lock", lock)
             return True, lock
 
@@ -660,10 +682,10 @@ class Store:
             if not row:
                 raise ApiError(404, f"lock {name!r} is not held")
             if row["holder"] != holder and not force:
-                raise ApiError(409, f"lock {name!r} is held by {row['holder']}", lock=dict(row))
+                raise ApiError(409, f"lock {name!r} is held by {row['holder']}", lock=one_line_row(row))
             self.db.execute("DELETE FROM locks WHERE name=?", (name,))
             self.bus.publish("lock", {"name": name, "released": True, "by": holder})
-            return dict(row)
+            return one_line_row(row)
 
 
     # ---- auth ------------------------------------------------------------
@@ -766,7 +788,7 @@ class Store:
             return _token_dict(row) if row else None
 
 
-AGENT_PATTERN_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9_.:/*-]{0,63}$")
+AGENT_PATTERN_RE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9_.:/*-]{0,63}\Z")
 
 
 def _token_dict(row: sqlite3.Row) -> dict:
@@ -827,6 +849,7 @@ def _str(
     pattern: re.Pattern | None = None,
     max_len: int = 200,
 ) -> str | None:
+    """A one-line text field of a request."""
     val = body.get(key)
     if val is None or val == "":
         if required:
@@ -834,7 +857,7 @@ def _str(
         return None
     if not isinstance(val, str):
         raise ApiError(400, f"field {key!r} must be a string")
-    val = val.strip()
+    val = one_line(val)
     if len(val) > max_len:
         raise ApiError(400, f"field {key!r} is longer than {max_len} characters")
     if pattern and not pattern.match(val):

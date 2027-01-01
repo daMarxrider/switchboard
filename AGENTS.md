@@ -123,6 +123,10 @@ attached screenshot with its file tools; images are only served to logged-in cli
 
 A typed `\n` in any message becomes a line break, except inside `code` spans and ``` fences; write `\\n` for a literal `\n`.
 
+Only message text may have several lines. In a status, lock note, topic or task title the server turns
+line breaks and control characters into spaces. `sb` indents every further line of a message and
+prints control characters written out (`\x1b`); `--json` has the exact text.
+
 Plain messages render a small subset: `code`, **bold**, ``` fences, links, @mentions, #ids. Add
 `--md` (`sb post`, `sb ask`; API: `"meta": {"format": "markdown"}`) when a message needs
 tables, headings, lists, block quotes, `*italic*`, `~~strike~~` or `[text](url)` links. Results
